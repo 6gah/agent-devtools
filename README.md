@@ -175,6 +175,17 @@ removes only the worktree and build dir, and `git worktree add` brings the work 
 - **Context budget alarm.** A PostToolUse hook that warns an agent when a single tool result is huge and suggests
   the smaller tool (`ad-peek`, the failure file, `ad-gate`).
 
+## Related tools
+
+Parts of this exist elsewhere, some more polished. If you only need one piece, look at these first:
+
+- [fgate](https://docs.rs/crate/fgate) - a build gate for agents sharing one machine and one Cargo target dir: per-profile locks, a queue, memory and CPU guards. Its author also found that memory runs out before CPU.
+- [Claude Code worktrees](https://docs.claude.com/en/docs/claude-code) - Claude Code can put each agent session in its own git worktree by itself.
+- [Claude Squad](https://github.com/smtg-ai/claude-squad) - runs several coding agents side by side, each in its own worktree and terminal.
+- cgroup v2 `memory.high` / `memory.max` (systemd slices) - the standard way to cap a group of processes; the [AgentCgroup](https://arxiv.org/abs/2602.09345) paper measures it for AI agents.
+
+What this repo adds is the combination, tuned on one real project: the lock and the memory-capped slice together, a guard hook, rated agent presets, headless UI sessions, affected-tests-only runs and rerere replays, with the numbers above.
+
 ## Tests
 
 ```sh
