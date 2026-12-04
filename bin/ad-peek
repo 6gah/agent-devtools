@@ -1,0 +1,66 @@
+#!/bin/bash
+# ad-peek FILE [--crop WxH+X+Y] [--max 1400]    small preview JPEG for an AI to look at (default longest side 1400, q80)
+# ad-peek --diff BEFORE AFTER [--max 1400]      only what changed: crops both to the box of changed pixels (+24 px margin)
+#                                              and puts them side by side, BEFORE left, AFTER right
+# Writes to RUN_DIR/peek/ and prints ONE line: the path (diff adds the changed box and share of pixels).
+# Why: an agent that reads a 2900x11000 screenshot sheet pays for every pixel in tokens, every turn after. Crop to the
+# part you need (--crop) and look at the preview, not the original. Needs ImageMagick 7 (`magick`).
+set -euo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+export AD_TOOL=ad-peek
+# shellcheck source=../lib/agentdev.sh
+. "$HERE/../lib/agentdev.sh"
+ad_load
+OUT=$RUN_DIR/peek
+MAXSIDE=1400
+MARGIN=${YPEEK_MARGIN:-24}
+crop=""; diff=0; files=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) awk 'NR>1 && /^#/{sub(/^# ?/,""); print; next} NR>1{exit}' "$0"; exit 0 ;;
+    --crop) crop=$2; shift 2 ;;
+    --max) MAXSIDE=$2; shift 2 ;;
+    --diff) diff=1; shift ;;
+    *) files+=("$1"); shift ;;
+  esac
+done
+mkdir -p "$OUT"
+for f in "${files[@]}"; do [ -f "$f" ] || { echo "ad-peek: no such file: $f" >&2; exit 2; }; done
+key() { printf '%s|' "$@" "$(stat -c %Y "${files[@]}" | tr '\n' ' ')" | md5sum | cut -c1-6; }
+
+if [ $diff = 0 ]; then
+  [ ${#files[@]} -eq 1 ] || { echo "usage: ad-peek FILE [--crop WxH+X+Y] [--max N]   (see --help)" >&2; exit 2; }
+  f=${files[0]}; stem=$(basename "${f%.*}")
+  dst="$OUT/$stem-$(key "$f" "$crop" "$MAXSIDE").jpg"
+  c=(); [ -n "$crop" ] && c=(-crop "$crop" +repage)
+  magick "${f}[0]" "${c[@]}" -background white -alpha remove -alpha off -resize "${MAXSIDE}x${MAXSIDE}>" -strip -quality 80 "$dst"
+  echo "$dst"
+  exit 0
+fi
+
+[ ${#files[@]} -eq 2 ] || { echo "usage: ad-peek --diff BEFORE AFTER [--max N]" >&2; exit 2; }
+a=${files[0]}; b=${files[1]}
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+# same canvas for both, then the changed area = bounding box of the difference above a 2% threshold
+dims=$(magick identify -format '%w %h\n' "${a}[0]" "${b}[0]" | awk 'NR==1{w=$1;h=$2} NR==2{if($1>w)w=$1; if($2>h)h=$2} END{print w"x"h}')
+for pair in "a:$a" "b:$b"; do
+  magick "${pair#*:}[0]" -background white -alpha remove -alpha off -gravity northwest -extent "$dims" +repage -type TrueColor "PNG24:$tmp/${pair%%:*}.png"
+done
+magick "$tmp/a.png" "$tmp/b.png" -compose difference -composite -colorspace gray -threshold 2% "$tmp/d.png"
+box=$(magick "$tmp/d.png" -format '%@' info: 2>/dev/null || true)   # WxH+X+Y of the changed pixels
+case "$box" in 0x0*|"") echo "no difference (at 2% threshold, canvas $dims)"; exit 0 ;; esac
+changed=$(magick compare -metric AE -fuzz 2% "$tmp/a.png" "$tmp/b.png" null: 2>&1 || true)
+changed=${changed%% *}; changed=${changed%%.*}
+total=$(( ${dims%x*} * ${dims#*x} ))
+pct=$(awk -v c="${changed:-0}" -v t="$total" 'BEGIN{printf "%.2f", 100*c/t}')
+W=${box%%x*}; rest=${box#*x}; H=${rest%%+*}; xy=${rest#*+}; X=${xy%%+*}; Y=${xy#*+}
+x0=$(( X - MARGIN )); [ $x0 -lt 0 ] && x0=0
+y0=$(( Y - MARGIN )); [ $y0 -lt 0 ] && y0=0
+cw=$(( W + MARGIN + (X - x0) )); ch=$(( H + MARGIN + (Y - y0) ))
+g="${cw}x${ch}+${x0}+${y0}"
+dst="$OUT/diff-$(basename "${a%.*}")-$(key "$a" "$b" "$MAXSIDE").jpg"
+for n in a b; do magick "$tmp/$n.png" -crop "$g" +repage "$tmp/$n.c.png"; done
+lab() { magick "$tmp/$1.c.png" -gravity north -background '#222' -fill white -pointsize 18 -splice 0x28 -annotate +0+4 "$2" "$tmp/$1.l.png"; }
+lab a before; lab b after
+magick "$tmp/a.l.png" -size 8x1 xc:'#c33' "$tmp/b.l.png" +append -background white -resize "${MAXSIDE}x${MAXSIDE}>" -strip -quality 80 "$dst"
+echo "$dst  changed box $box, ${pct}% of pixels differ"

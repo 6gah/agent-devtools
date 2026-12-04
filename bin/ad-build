@@ -1,0 +1,101 @@
+#!/bin/bash
+# ad-build [-C WORKTREE] [MODE] [ARGS...]   build/test a worktree the way a shared machine needs it:
+#   one slot of the build lock (ad-lock), inside the memory-capped systemd slice, with the worktree's own
+#   output dir, the whole output in a log and a short failure file to read instead of the log.
+#
+# Modes:
+#   build [ARGS]         BUILD_CMD + ARGS under the lock (the default when no mode is given)
+#   test [ARGS]          with TEST_COMPILE_CMD set: compile under the lock, then TEST_CMD + ARGS WITHOUT it, so a
+#                        40-minute test run never blocks everybody else's builds. Without it: TEST_CMD under the lock.
+#   cargo-test [ARGS]    `cargo test ARGS --no-run` under the lock, then `cargo test ARGS` outside it
+#   run CMD...           any command under the lock (also: ad-build -- CMD...)
+#   free CMD...          any command, slice and logs but NO lock (for things that only read build output)
+#
+# Per worktree (made by ad-kit): .local/agentdev/env is sourced first (own output dir, extra env).
+# Output: .local/agentdev/build.log (all of it), .local/agentdev/failure.txt on failure: SNAPSHOT_CMD's
+# summary (ad-rust-snap for cargo) or the log's last 40 lines. Timing printed from when the lock was taken,
+# plus how long it waited for it.
+# Env: AD_QUIET=1 prints only the result lines.  AD_NO_SLICE=1 skips the systemd slice.
+set -uo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+export AD_TOOL=ad-build
+# shellcheck source=../lib/agentdev.sh
+. "$HERE/../lib/agentdev.sh"
+wt=.
+case "${1:-}" in -h|--help) ad_help "$0"; exit 0 ;; esac
+if [ "${1:-}" = -C ]; then wt=$2; shift 2; fi
+wt=$(ad_worktree "$wt")
+cd "$wt" || exit 2
+ad_load
+st=$(ad_wt_state "$wt")
+# shellcheck disable=SC1091
+[ -f "$st/env" ] && . "$st/env"
+for kv in "${BUILD_ENV[@]}"; do export "${kv?}"; done
+
+mode=${1:-build}; [ $# -gt 0 ] && shift
+case "$mode" in
+  --) mode=run ;;
+  build|test|cargo-test|run|free) ;;
+  *) set -- "$mode" "$@"; mode=build ;;   # bare args = extra build args
+esac
+
+log=$st/build.log; stamp=$st/lock-taken
+: > "$log"; rm -f "$stamp"
+queued=$(date +%s.%N)
+
+use_slice=0
+if [ "${AD_NO_SLICE:-0}" != 1 ] && [ "$USE_SLICE" != 0 ] && command -v systemd-run >/dev/null \
+   && systemctl --user show-environment >/dev/null 2>&1; then use_slice=1; fi
+
+# one LOCKED|FREE run of CMD, appended to the log
+phase() {
+  local how=$1; shift
+  local cmd=("$@")
+  if [ $use_slice = 1 ]; then cmd=(systemd-run --user --scope --quiet --collect --slice="$SLICE" -- "${cmd[@]}"); fi
+  if [ "$how" = LOCKED ]; then cmd=("$HERE/ad-lock" "${cmd[@]}")
+  elif [ ! -s "$stamp" ]; then date +%s.%N > "$stamp"; fi
+  echo "\$ ${*}" >> "$log"
+  if [ "${AD_QUIET:-0}" = 1 ]; then AD_LOCK_STAMP=$stamp "${cmd[@]}" >> "$log" 2>&1; return $?; fi
+  AD_LOCK_STAMP=$stamp "${cmd[@]}" 2>&1 | tee -a "$log"; return "${PIPESTATUS[0]}"
+}
+
+desc=""
+case "$mode" in
+  build) desc="${BUILD_CMD[*]} $*"; phase LOCKED "${BUILD_CMD[@]}" "$@"; rc=$? ;;
+  run)   [ $# -gt 0 ] || ad_die "run needs a command"; desc="$*"; phase LOCKED "$@"; rc=$? ;;
+  free)  [ $# -gt 0 ] || ad_die "free needs a command"; desc="$*"; phase FREE "$@"; rc=$? ;;
+  test)
+    desc="${TEST_CMD[*]} $*"
+    if [ ${#TEST_COMPILE_CMD[@]} -gt 0 ]; then
+      phase LOCKED "${TEST_COMPILE_CMD[@]}"; rc=$?
+      if [ $rc = 0 ]; then ad_say "compiled; running the tests without the build lock"; phase FREE "${TEST_CMD[@]}" "$@"; rc=$?; fi
+    else
+      phase LOCKED "${TEST_CMD[@]}" "$@"; rc=$?
+    fi ;;
+  cargo-test)
+    desc="cargo test $*"
+    pre=(); post=(); seen=0
+    for a in "$@"; do if [ "$a" = -- ] || [ $seen = 1 ]; then seen=1; post+=("$a"); else pre+=("$a"); fi; done
+    phase LOCKED cargo test "${pre[@]}" --no-run; rc=$?
+    if [ $rc = 0 ]; then ad_say "compiled; running the tests without the build lock"; phase FREE cargo test "${pre[@]}" "${post[@]}"; rc=$?; fi ;;
+esac
+
+end=$(date +%s.%N)
+start=$(cat "$stamp" 2>/dev/null || echo "$queued")
+secs=$(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.1f", b-a}')
+waited=$(awk -v a="$queued" -v b="$start" 'BEGIN{printf "%.0f", b-a}')
+echo "$secs" > "$st/last-seconds"
+if [ "$rc" -ne 0 ]; then
+  if [ -n "$SNAPSHOT_CMD" ]; then
+    # shellcheck disable=SC2086
+    $SNAPSHOT_CMD "$log" --worktree "$wt" --command "$desc" --seconds "$secs" --out "$st/failure.txt" >/dev/null 2>&1 \
+      || tail -n 40 "$log" > "$st/failure.txt"
+  else
+    { echo "FAILED: $desc  (exit $rc, ${secs}s, $(git rev-parse --short HEAD 2>/dev/null))"; tail -n 40 "$log"; } > "$st/failure.txt"
+  fi
+  ad_say "FAILED (exit $rc, ${secs}s from lock to end, waited ${waited}s for the lock). Read $st/failure.txt"
+else
+  rm -f "$st/failure.txt"
+  ad_say "ok (${secs}s from lock to end, waited ${waited}s for the lock)"
+fi
+exit "$rc"

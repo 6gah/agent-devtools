@@ -1,0 +1,92 @@
+#!/bin/bash
+# ypool: an always-built origin/main in prebuilt slots, handed out to tasks.
+#   ypool refresh [--slots N] [--if-idle]   fetch origin/main; every FREE slot (create up to N, default 1) is moved
+#                                           to it and rebuilt (incremental: only what changed) with the devtools patch
+#   ypool take TASK                         a free slot becomes branch TASK from origin/main; prints its path
+#   ypool release SLOT [--force]            hand it back: patches out, must be clean, back to origin/main
+#   ypool status
+# A slot is $YAPFAST_SRC/pool-N with its own target pool-N-target (the `fast` build of
+# `-p yapfast --features yapfast/devtools`, ~5 GB), so a task that takes it builds only what its
+# own edits changed. --if-idle (the systemd timer's mode) does nothing while the build lock is held
+# or the 1-minute load is over 3.5. Disk floor 20 GB: a slot is only created with 28 GB free.
+# [examples/yapfast] Reference copy of a tool from the Yapfast setup this repo grew out of. Paths are
+# generalized (YAPFAST_SRC = folder of worktrees, YAPFAST_WORK = scratch/tools folder); it calls tools that are
+# not in this repo (ydt: a private devtools patch; scripts/ui-session: Yapfast's own headless test display).
+# Read it for the pattern; it does not run as-is outside that setup.
+YAPFAST_SRC=${YAPFAST_SRC:-$HOME/src/yapfast-src}
+YAPFAST_WORK=${YAPFAST_WORK:-$HOME/src/yapfast-work}
+set -euo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+SRC=$YAPFAST_SRC
+REPO=$SRC/yapfast
+LOCK=$YAPFAST_WORK/.iced-build.lock
+FLOOR_GB=${YAPFAST_DISK_FLOOR_GB:-20}
+free_gb() { df -BG --output=avail "$HOME" | tail -1 | tr -dc 0-9; }
+slot_state() { cat "$SRC/$1/.local/slot" 2>/dev/null || echo "free"; }
+slots() { local d; for d in "$SRC"/pool-[0-9]*; do case $d in *-target) continue ;; esac; [ -e "$d/.git" ] && basename "$d" || true; done; }
+
+cmd=${1:-status}; shift || true
+case $cmd in
+  status)
+    echo "disk free: $(free_gb) GB (floor $FLOOR_GB)"
+    git -C "$REPO" fetch -q origin main 2>/dev/null || true
+    echo "origin/main: $(git -C "$REPO" rev-parse --short origin/main)"
+    for s in $(slots); do
+      echo "$s: $(slot_state "$s")  built: $(cat "$SRC/$s/.local/slot-built" 2>/dev/null || echo never)  target: $(du -sh "$SRC/$s-target" 2>/dev/null | cut -f1)"
+    done ;;
+  refresh)
+    n=1; idle=0
+    while [ $# -gt 0 ]; do case $1 in --slots) n=$2; shift ;; --if-idle) idle=1 ;; esac; shift; done
+    if [ $idle = 1 ]; then
+      load=$(cut -d' ' -f1 /proc/loadavg)
+      if awk -v l="$load" 'BEGIN{exit !(l>3.5)}'; then echo "ypool: busy (load $load), skipping"; exit 0; fi
+      if ! flock -n "$LOCK" true; then echo "ypool: build lock held, skipping"; exit 0; fi
+    fi
+    git -C "$REPO" fetch -q origin main
+    sha=$(git -C "$REPO" rev-parse --short origin/main)
+    for i in $(seq 1 "$n"); do
+      s=pool-$i; wt=$SRC/$s
+      [ "$(slot_state "$s")" = free ] || { echo "$s: in use ($(slot_state "$s")), left alone"; continue; }
+      if [ ! -d "$wt" ]; then
+        [ "$(free_gb)" -ge $((FLOOR_GB + 8)) ] || { echo "ypool: $(free_gb) GB free, need $((FLOOR_GB + 8)) for a new slot; skipping $s" >&2; continue; }
+        git -C "$REPO" worktree add -q --detach "$wt" origin/main
+        mkdir -p "$wt/.local"
+        printf 'export CARGO_TARGET_DIR=%s\nexport PIPEWIRE_REMOTE=/nonexistent PULSE_SERVER=unix:/nonexistent\nexport NIX_CONFIG="experimental-features = nix-command flakes"\nexport YAPFAST_WESTON_RENDERER=pixman\n' "$SRC/$s-target" > "$wt/.local/yenv"
+      else
+        "$HERE/ydt" remove "$wt" >/dev/null || true
+        git -C "$wt" reset -q --hard
+        git -C "$wt" checkout -q --detach origin/main
+      fi
+      "$HERE/ydt" apply "$wt" >/dev/null
+      start=$(date +%s)
+      AD_QUIET=1 ad-build -C "$wt" build --locked --profile fast -p yapfast --bin yapfast --features yapfast/devtools >/dev/null
+      took=$(cat "$wt/.local/agentdev/last-seconds" 2>/dev/null || echo "$(( $(date +%s) - start ))")
+      echo "$sha $(date -Is) ${took}s" > "$wt/.local/slot-built"
+      echo "$s: at $sha, built in ${took}s (lock wait excluded)"
+    done ;;
+  take)
+    task=${1:?usage: ypool take TASK}
+    git -C "$REPO" fetch -q origin main
+    for s in $(slots); do
+      [ "$(slot_state "$s")" = free ] || continue
+      wt=$SRC/$s
+      "$HERE/ydt" remove "$wt" >/dev/null || true
+      git -C "$wt" reset -q --hard
+      git -C "$wt" checkout -q -B "$task" origin/main
+      "$HERE/ydt" apply "$wt" >/dev/null
+      echo "task $task since $(date -Is)" > "$wt/.local/slot"
+      echo "$wt"; exit 0
+    done
+    echo "ypool: no free slot (ypool status; ypool refresh --slots N makes more)" >&2; exit 1 ;;
+  release)
+    s=${1:?usage: ypool release pool-N}; force=${2:-}
+    wt=$SRC/$s
+    "$HERE/kit" clean "$wt" >/dev/null
+    if [ -n "$(git -C "$wt" status --porcelain)" ] && [ "$force" != --force ]; then
+      echo "ypool: $s has uncommitted work; commit it or release --force" >&2; "$HERE/ydt" apply "$wt" >/dev/null || true; exit 1
+    fi
+    git -C "$wt" reset -q --hard; git -C "$wt" checkout -q --detach origin/main
+    rm -f "$wt/.local/slot"; "$HERE/ydt" apply "$wt" >/dev/null || true
+    echo "$s: free" ;;
+  *) sed -n 2,12p "$0"; exit 2 ;;
+esac

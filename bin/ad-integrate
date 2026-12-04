@@ -1,0 +1,205 @@
+#!/bin/bash
+# ad-integrate LIST [--train] [--continue|--restart] [--no-build] [--adopt] [--name N] [--rm]
+#   Rebuilds an integration branch (a personal build, a release train, "main + my 12 open PRs") from a list file in
+#   a SCRATCH worktree WORKTREES_DIR/int-NAME on its own branch NAME, with git rerere replaying every conflict
+#   resolution it has seen before. Never touches the real integration branch or any remote.
+#   LIST format, one per line ('#' starts a note):
+#       name my-build                 # optional: branch / worktree name (default int)
+#       base 1a2b3c4                  # the commit to start from
+#       merge feature-x => 5d6e7f8    # merge REF; "=> SHA" (optional) = the commit the real branch got for this step
+#       pick 9a8b7c6 => 1f2e3d4       # cherry-pick REF
+#   - one line per step: conflicting files, files rerere replayed, hunks left, and whether the tree equals `=> SHA`
+#   - stops at the FIRST step with a conflict rerere can't resolve and prints exactly the files and hunk line ranges
+#     left; fix them in the scratch worktree, `git add` them, then `ad-integrate LIST --continue` (that teaches rerere)
+#   - clean end: `ad-build -C WT build` (BUILD_CMD) unless --no-build
+#   --train   learn, don't build: each step is re-run on its REAL parent (`=> SHA`^) and, where rerere has no answer,
+#             the resolution is taken from that commit and recorded (what git's contrib rerere-train.sh does, for picks too)
+#   --adopt   when a step's tree differs from its `=> SHA` (a merge commit's own edits beyond the conflicts, like a rename
+#             the merge needed in a file nobody conflicted in), commit that difference as "ad-integrate: carry ..."
+#   --restart throw the scratch worktree and branch away first      --rm  remove them and stop
+#   Exit: 0 done, 3 stopped on a conflict, 1 error.
+# Measured on a real 14-step list (4 merges, 6 picks, 92 conflicting files, 224 hunks): rerere alone replayed 76 of 92
+# files; after --train (10 s) it replayed 92 of 92 and the whole list ran in 8 s, ending on a tree identical to the
+# real branch's (with --adopt).
+set -uo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+export AD_TOOL=ad-integrate
+# shellcheck source=../lib/agentdev.sh
+. "$HERE/../lib/agentdev.sh"
+ad_load
+REPO=${PROJECT_ROOT:-}
+LIST=""
+adopt=0; train=0; cont=0; restart=0; rmonly=0; build=full; name=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) awk 'NR>1 && /^#/{sub(/^# ?/,""); print; next} NR>1{exit}' "$0"; exit 0 ;;
+    --train) train=1 ;; --adopt) adopt=1 ;; --continue) cont=1 ;; --restart) restart=1 ;; --rm) rmonly=1 ;;
+    --no-build) build=none ;;
+    --name) name=$2; shift ;;
+    -*) echo "ad-integrate: unknown option $1 (see --help)" >&2; exit 2 ;;
+    *) LIST=$1 ;;
+  esac
+  shift
+done
+[ -n "$LIST" ] && [ -f "$LIST" ] || { echo "ad-integrate: no list file ${LIST:-(none given)} (see --help)" >&2; exit 2; }
+[ -n "$REPO" ] || { echo "ad-integrate: no project (run inside the repo or set PROJECT_ROOT)" >&2; exit 2; }
+git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || { echo "ad-integrate: $REPO is not a git repo" >&2; exit 2; }
+
+# ---- parse the list
+kinds=(); refs=(); exps=(); notes=(); base=""; lname=""
+while IFS= read -r line; do
+  note=""; case "$line" in *'#'*) note=${line#*#}; note=${note# }; line=${line%%#*} ;; esac
+  # shellcheck disable=SC2086  # split the line into words on purpose
+  set -- $line; [ $# -gt 0 ] || continue
+  case "$1" in
+    name) lname=$2 ;;
+    base) base=$2 ;;
+    merge|pick) kinds+=("$1"); refs+=("$2"); exps+=("${4:-}"); notes+=("$note") ;;
+    *) echo "ad-integrate: bad line in $LIST: $line" >&2; exit 2 ;;
+  esac
+done < "$LIST"
+[ -n "$base" ] || { echo "ad-integrate: $LIST has no base line" >&2; exit 2; }
+name=${name:-${lname:-int}}
+WT=$WORKTREES_DIR/int-$name
+BR=$name
+G() { git -C "$WT" "$@"; }
+for r in "$base" "${refs[@]}" "${exps[@]}"; do
+  [ -z "$r" ] || git -C "$REPO" cat-file -e "$r^{commit}" 2>/dev/null || { echo "ad-integrate: $r is not a commit in $REPO" >&2; exit 2; }
+done
+if [ "$(git -C "$REPO" config --get rerere.enabled)" != true ]; then
+  git -C "$REPO" config rerere.enabled true; git -C "$REPO" config rerere.autoupdate true
+  echo "ad-integrate: turned rerere on in $REPO"
+fi
+export GIT_EDITOR=true GIT_MERGE_AUTOEDIT=no
+
+drop() { git -C "$REPO" worktree remove --force "$WT" 2>/dev/null; rm -rf "$WT"; git -C "$REPO" worktree prune; [ "${1:-}" = keepbranch ] || git -C "$REPO" branch -D "$BR" >/dev/null 2>&1; true; }
+if [ $rmonly = 1 ]; then drop; echo "ad-integrate: removed $WT and branch $BR"; exit 0; fi
+
+# ---- helpers
+left_report() {  # unmerged files with their conflict hunk line ranges
+  local f
+  G diff --name-only --diff-filter=U | while read -r f; do
+    awk -v f="$f" '/^<<<<<<< /{s=NR} /^>>>>>>> /{r=r (r?", ":"") s "-" NR; n++}
+      END{printf "  %s: %d hunk%s (lines %s)\n", f, n, n==1?"":"s", r}' "$WT/$f"
+  done
+}
+count_hunks() {  # count_hunks FILES... -> total <<<<<<< markers
+  local f n=0 c; for f in "$@"; do c=$(grep -c '^<<<<<<< ' "$WT/$f" 2>/dev/null); n=$((n + ${c:-0})); done; echo $n
+}
+unmerged() { G diff --name-only --diff-filter=U; }
+conflict_total() { # number of conflicted paths git recorded for rerere (MERGE_RR holds NUL-separated entries)
+  local rr; rr=$(G rev-parse --git-path MERGE_RR); [ -f "$rr" ] && tr -cd '\0' < "$rr" | wc -c || echo 0
+}
+RR=(); [ -n "${AD_INT_NORERERE:-}" ] && RR=(-c rerere.enabled=false)   # AD_INT_NORERERE=1: test the stop-and-continue path
+run_step() { # run_step KIND REF  -> leaves the result staged; returns 0 ok (committed), 1 conflicts left, 2 error
+  local kind=$1 ref=$2
+  if [ "$kind" = merge ]; then
+    G "${RR[@]}" merge --no-ff --no-commit "$ref" >/dev/null 2>&1; local rc=$?
+    [ $rc = 0 ] && { finish_step merge "$ref"; return 0; }
+  else
+    G "${RR[@]}" cherry-pick --no-commit "$ref" >/dev/null 2>&1; local rc=$?
+    [ $rc = 0 ] && { finish_step pick "$ref"; return 0; }
+  fi
+  # conflicts, maybe all answered by rerere (autoupdate stages them)
+  if [ -z "$(unmerged)" ]; then
+    finish_step "$kind" "$ref" || return 2
+    return 0
+  fi
+  return 1
+}
+finish_step() { # finish_step KIND REF: commit what is staged (merge: its message; pick: the original's)
+  if [ "$1" = merge ]; then G commit -q --no-edit -m "Merge $2 into $BR" >/dev/null 2>&1
+  else G commit -q -C "$2" >/dev/null 2>&1; fi
+}
+dry_count() { # dry_count KIND REF -> "files hunks" the step conflicts in with rerere OFF; leaves the tree as it was
+  local kind=$1 ref=$2 files hunks
+  if [ "$kind" = merge ]; then G -c rerere.enabled=false merge --no-ff --no-commit "$ref" >/dev/null 2>&1
+  else G -c rerere.enabled=false cherry-pick --no-commit "$ref" >/dev/null 2>&1; fi
+  mapfile -t U < <(unmerged); files=${#U[@]}; hunks=$(count_hunks "${U[@]}")
+  G reset -q --hard HEAD; G merge --abort >/dev/null 2>&1; rm -f "$(G rev-parse --git-path MERGE_RR)"
+  G reset -q --hard HEAD
+  echo "$files $hunks"
+}
+carry() { # carry SHA: commit the difference between HEAD and SHA
+  G diff --binary HEAD "$1" | G apply --index 2>/dev/null && G commit -q -m "ad-integrate: carry ${1:0:9}'s own edits beyond the conflicts" >/dev/null 2>&1
+}
+tree_vs() { # tree_vs SHA -> "identical" or "N files differ: a b c"
+  local n; n=$(G diff --name-only "$1" HEAD | wc -l)
+  [ "$n" = 0 ] && echo identical || echo "$n files differ: $(G diff --name-only "$1" HEAD | head -3 | xargs echo)$([ "$n" -gt 3 ] && echo ' ...')"
+}
+
+# ---- training: re-run each step on its real parent, record what rerere can't answer
+if [ $train = 1 ]; then
+  WT=$WORKTREES_DIR/int-train; [ -d "$WT" ] && drop keepbranch
+  git -C "$REPO" worktree add -q --detach "$WT" "$base" || exit 1
+  tf=0; tl=0; tn=0; t0=$SECONDS
+  for i in "${!kinds[@]}"; do
+    e=${exps[$i]}; [ -n "$e" ] || continue
+    p=$(git -C "$REPO" rev-parse "$e^1"); G checkout -q --detach "$p" || exit 1
+    read -r tfiles thunks < <(dry_count "${kinds[$i]}" "${refs[$i]}")
+    if [ "$tfiles" = 0 ]; then printf '%-5s %-10s no conflict\n' "${kinds[$i]}" "${refs[$i]:0:9}"; continue; fi
+    run_step "${kinds[$i]}" "${refs[$i]}"; rc=$?
+    if [ $rc = 0 ]; then printf '%-5s %-10s %d conflicting files, all replayed already (%d hunks)\n' "${kinds[$i]}" "${refs[$i]:0:9}" "$tfiles" "$thunks"; tn=$((tn+tfiles)); G reset -q --hard "$p"; continue; fi
+    mapfile -t U < <(unmerged); left=${#U[@]}; lh=$(count_hunks "${U[@]}")
+    G checkout -q "$e" -- "${U[@]}" && G rerere >/dev/null 2>&1
+    printf '%-5s %-10s %d conflicting files: %d replayed, learned %d files (%d hunks) from %s\n' "${kinds[$i]}" "${refs[$i]:0:9}" "$tfiles" $((tfiles-left)) "$left" "$lh" "${e:0:9}"
+    tn=$((tn+tfiles-left)); tf=$((tf+left)); tl=$((tl+lh))
+    G reset -q --hard "$p"; G merge --abort >/dev/null 2>&1; G reset -q --hard "$p"
+  done
+  drop keepbranch
+  echo "ad-integrate --train: learned $tf files ($tl hunks), $tn already known, $((SECONDS-t0))s"
+  exit 0
+fi
+
+# ---- the integration
+state() { G rev-parse --git-path ad-integrate-state; }
+start=0
+if [ $restart = 1 ]; then drop; fi
+if [ -d "$WT" ]; then
+  [ $cont = 1 ] || { echo "ad-integrate: $WT exists (a stopped run?). --continue after fixing it, --restart to begin again, --rm to delete." >&2; exit 1; }
+  start=$(cat "$(state)" 2>/dev/null || echo 0)
+  # finish the step that was fixed by hand
+  if [ -n "$(unmerged)" ] || G diff --check HEAD 2>&1 | grep -q 'leftover conflict marker'; then
+    echo "ad-integrate: still unresolved:"; left_report; exit 3
+  fi
+  finish_step "${kinds[$start]}" "${refs[$start]}"
+  G rerere >/dev/null 2>&1
+  echo "step $((start+1)) (${kinds[$start]} ${refs[$start]:0:9}) finished by hand, committed, recorded for rerere"
+  start=$((start+1))
+else
+  git -C "$REPO" worktree add -q -b "$BR" "$WT" "$base" 2>&1 | tail -1 || exit 1
+  [ -d "$WT" ] || { echo "ad-integrate: couldn't make $WT (branch $BR exists? --restart)" >&2; exit 1; }
+fi
+tf=0; tr=0; th=0; tl=0; t0=$SECONDS
+echo "ad-integrate $LIST -> $WT (branch $BR), ${#kinds[@]} steps"
+for ((i=start; i<${#kinds[@]}; i++)); do
+  kind=${kinds[$i]}; ref=${refs[$i]}; s0=$SECONDS
+  read -r files hunks < <(dry_count "$kind" "$ref")
+  run_step "$kind" "$ref"; rc=$?
+  if [ $rc = 2 ]; then echo "step $((i+1)) $kind ${ref:0:9}: git failed"; exit 1; fi
+  if [ $rc = 1 ]; then
+    echo "$i" > "$(state)"
+    mapfile -t U < <(unmerged); left=${#U[@]}; lh=$(count_hunks "${U[@]}")
+    tf=$((tf+files)); tr=$((tr+files-left)); th=$((th+hunks)); tl=$((tl+lh))
+    echo "step $((i+1)) $kind ${ref:0:9} STOP: $files conflicting files ($hunks hunks), rerere replayed $((files-left)), $left files ($lh hunks) left:"
+    left_report
+    echo "fix them in $WT, git add them, then: ad-integrate $LIST --continue"
+    exit 3
+  fi
+  tf=$((tf+files)); tr=$((tr+files)); th=$((th+hunks))
+  treeinfo="no expected sha"
+  if [ -n "${exps[$i]}" ]; then
+    treeinfo="tree vs ${exps[$i]:0:9}: $(tree_vs "${exps[$i]}")"
+    if [ $adopt = 1 ] && [ "$(tree_vs "${exps[$i]}")" != identical ]; then
+      carry "${exps[$i]}" && treeinfo="tree vs ${exps[$i]:0:9}: carried $(G diff --name-only HEAD~1 HEAD | wc -l) file(s) of its own edits, now $(tree_vs "${exps[$i]}")"
+    fi
+  fi
+  echo "$((i+1)) $kind ${ref:0:9}: $files conflicting files ($hunks hunks), all replayed; $treeinfo  [$((SECONDS-s0))s]"
+done
+pct=100; [ $tf -gt 0 ] && pct=$((100*tr/tf))
+echo "merged: $tr of $tf conflicting files replayed by rerere ($pct%), $((th-tl)) of $th hunks; $(G rev-parse --short HEAD) in $((SECONDS-t0))s"
+
+# ---- build
+[ $build = none ] && exit 0
+"$HERE/ad-build" -C "$WT" build || { echo "ad-integrate: build failed, see $WT/.local/agentdev/failure.txt"; exit 1; }
+echo "ad-integrate: built in $WT"

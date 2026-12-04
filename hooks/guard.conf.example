@@ -1,0 +1,17 @@
+# agent-guard.sh settings. Copy to ~/.config/agentdev/guard.conf (or point AGENT_GUARD_CONF at it). Plain bash.
+
+# Binaries agents must never start by hand (for example the build you use every day). Absolute paths;
+# paths under $HOME also match their ~ and $HOME spellings.
+PROTECTED_BINS=("$HOME/apps/myapp/bin/myapp")
+
+# The one command allowed to start them (a safe swap script that backs up, checks and rolls back).
+LAUNCH_VIA="myapp-swap"
+
+# Folders agents must never rm (live user data). Test instances get their own --data-dir instead.
+PROTECTED_DIRS=("$HOME/.local/share/myapp")
+
+# pkill / killall / pgrep -f
+BLOCK_KILL_PATTERNS=1
+
+# git push, gh pr|release|repo create
+BLOCK_PUBLISH=1

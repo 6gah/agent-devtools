@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""ad-rust-snap: a failure snapshot of a cargo log, a small text file to read instead of scrolling the log.
+
+  ad-rust-snap LOG [--worktree WT] [--command TEXT] [--seconds N] [--out FILE]
+
+Reads a cargo build/check/test log and writes the snapshot
+(max ~60 lines; default WT/.local/agentdev/failure.txt): the command, git sha + branch + diff stat, each rustc error
+once at file:line with its message, the failing test names with the first
+lines of their panic, and the log's own path. Set SNAPSHOT_CMD=ad-rust-snap in
+agentdev.conf and ad-build calls it when a build fails; it prints the
+snapshot's path and a one-line summary.
+
+Why: a failed workspace build can be thousands of lines. An agent that reads
+the log pays for all of it; this file is usually under 20 lines.
+"""
+import argparse, re, subprocess, sys
+from pathlib import Path
+
+ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+HEAD = re.compile(r'^(error|warning)(?:\[(\w+)\])?: (.*)$')
+PLACE = re.compile(r'^\s+-->\s+(\S+?):(\d+)(?::(\d+))?\s*$')
+FAILED = re.compile(r'^test (\S+) \.\.\. FAILED$')
+LABEL = re.compile(r'^\s*\|[\s]*[\^~-]+\s+(\S.*)$')
+PANIC = re.compile(r"^thread '([^']*)'.*panicked at (.*?):?$")
+RESULT = re.compile(r'^test result: (FAILED|ok)\. (\d+) passed; (\d+) failed')
+SKIP_HEADS = ('aborting due to', 'could not compile', 'build failed', 'test failed')
+
+
+def git(wt, *args):
+    try:
+        return subprocess.run(['git', '-C', str(wt), *args], capture_output=True, text=True, timeout=20).stdout.strip()
+    except Exception:
+        return ''
+
+
+def parse(lines):
+    errors, seen = [], {}
+    tests, panics, results = [], {}, []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = HEAD.match(line)
+        if m and m.group(1) == 'error' and not m.group(3).startswith(SKIP_HEADS):
+            key = (m.group(2), m.group(3))
+            place = ''
+            label = ''
+            for j in range(i + 1, min(i + 14, len(lines))):
+                p = PLACE.match(lines[j])
+                if p and not place:
+                    place = f'{p.group(1)}:{p.group(2)}'
+                l = LABEL.match(lines[j])
+                if l and not label:
+                    label = re.sub(r'^[\^~\-\s]+', '', l.group(1))
+                if HEAD.match(lines[j]):
+                    break
+            key = (key, place)
+            if key in seen:
+                errors[seen[key]][3] += 1
+            else:
+                seen[key] = len(errors)
+                errors.append([place or '(no place)', m.group(2) or '', m.group(3) + (f'  -- {label}' if label else ''), 1])
+        m = FAILED.match(line)
+        if m and m.group(1) not in tests:
+            tests.append(m.group(1))
+        m = PANIC.match(line)
+        if m:
+            nxt = lines[i + 1].strip() if i + 1 < len(lines) else ''
+            panics.setdefault(m.group(1), f'{m.group(2)}: {nxt}')
+        m = RESULT.match(line)
+        if m:
+            results.append(line)
+        i += 1
+    return errors, tests, panics, results
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('log'); ap.add_argument('--worktree', default='.')
+    ap.add_argument('--command', default=''); ap.add_argument('--seconds', default='')
+    ap.add_argument('--out')
+    a = ap.parse_args()
+    wt = Path(a.worktree).resolve()
+    text = ANSI.sub('', Path(a.log).read_text(errors='replace'))
+    errors, tests, panics, results = parse(text.splitlines())
+    out = Path(a.out) if a.out else wt / '.local/agentdev/failure.txt'
+    out.parent.mkdir(parents=True, exist_ok=True)
+    w = []
+    w.append(f'FAILURE SNAPSHOT  {a.command}'.rstrip())
+    w.append(f'worktree {wt}  branch {git(wt, "rev-parse", "--abbrev-ref", "HEAD")}  sha {git(wt, "rev-parse", "--short", "HEAD")}'
+             + (f'  took {a.seconds}s' if a.seconds else ''))
+    stat = git(wt, 'diff', '--stat', 'HEAD').splitlines()
+    w.append('uncommitted: ' + (stat[-1].strip() if stat else 'nothing'))
+    if len(stat) > 1:
+        w += ['  ' + s.strip() for s in stat[:-1][:12]]
+        if len(stat) > 13:
+            w.append(f'  ... {len(stat) - 13} more files')
+    w.append(f'{len(errors)} compile error(s), {len(tests)} failing test(s)')
+    for place, code, msg, count in errors[:15]:
+        w.append(f'  E {place} {("[" + code + "] ") if code else ""}{msg[:160]}' + (f'  (x{count})' if count > 1 else ''))
+    if len(errors) > 15:
+        w.append(f'  ... {len(errors) - 15} more errors in the log')
+    for name in tests[:25]:
+        short = name.rsplit('::', 1)[-1]
+        why = panics.get(name) or next((v for k, v in panics.items() if k == name or k.endswith(short)), '')
+        w.append(f'  T {name}' + (f'  <- {why[:200]}' if why else ''))
+    if len(tests) > 25:
+        w.append(f'  ... {len(tests) - 25} more failing tests')
+    for r in results[-4:]:
+        w.append('  ' + r.strip()[:160])
+    w.append(f'full log: {Path(a.log).resolve()}')
+    out.write_text('\n'.join(w) + '\n')
+    print(f'{out}  ({len(errors)} errors, {len(tests)} failing tests)')
+
+
+if __name__ == '__main__':
+    main()

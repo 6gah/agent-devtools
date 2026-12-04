@@ -1,0 +1,141 @@
+#!/bin/bash
+# ad-kit new NAME [--base REF] [--no-patches]   one ready worktree per task
+# ad-kit clean [WORKTREE]                       take the local-only dev patches out (before a commit)
+# ad-kit rm NAME [--force]                      delete the worktree and its output dir; the branch goes only if merged
+# ad-kit list                                   the task worktrees, their branch, output dir size, dirty or not
+# ad-kit path NAME                              print the worktree path
+#
+# `new` makes, from a freshly fetched BASE_REF:
+#   - WORKTREES_DIR/NAME on a new branch NAME
+#   - its OWN build output dir TARGETS_DIR/NAME-target, exported as TARGET_ENV (default CARGO_TARGET_DIR) in
+#     .local/agentdev/env, which ad-build sources: two agents never share or clobber build output
+#   - WT_ENV lines in that env file (for example audio off, a private display, a test data dir)
+#   - KIT_PATCHES applied as LOCAL patches (dev-only hooks, rich fixture data, debug panels) plus a pre-commit hook
+#     that refuses a commit while they are in, so they cannot reach a branch
+#   - .local/ in the repo's info/exclude, so logs and env never show in git status
+# It refuses when the disk has less than DISK_FLOOR_GB + KIT_NEED_GB free: build dirs are big, and a full
+# disk breaks every agent at once.
+set -euo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+export AD_TOOL=ad-kit
+# shellcheck source=../lib/agentdev.sh
+. "$HERE/../lib/agentdev.sh"
+case "${1:-}" in ""|-h|--help) ad_help "$0"; exit 2 ;; esac
+ad_load
+[ -n "${PROJECT_ROOT:-}" ] || ad_die "no project: run inside the repo or set PROJECT_ROOT in agentdev.conf"
+G() { git -C "$PROJECT_ROOT" "$@"; }
+MARK=agentdev-patches          # per-worktree file in the worktree's git dir: the patches that are in
+HOOK_TAG="# agentdev pre-commit guard"
+
+install_guard() {
+  local hooks f
+  hooks=$(G rev-parse --path-format=absolute --git-path hooks)
+  f=$hooks/pre-commit
+  mkdir -p "$hooks"
+  if [ -e "$f" ] && ! grep -q "$HOOK_TAG" "$f"; then
+    ad_say "warning: $f exists and is not ours; add this line to it yourself: [ ! -e \"\$(git rev-parse --git-dir)/$MARK\" ] || exit 1"
+    return 0
+  fi
+  cat > "$f" <<H
+#!/bin/sh
+$HOOK_TAG: local dev patches must not be committed
+if [ -e "\$(git rev-parse --git-dir)/$MARK" ]; then
+  echo "pre-commit: local dev patches are applied here ($(basename "$HERE")/ad-kit clean takes them out):" >&2
+  sed 's/^/  /' "\$(git rev-parse --git-dir)/$MARK" >&2
+  exit 1
+fi
+H
+  chmod +x "$f"
+}
+
+clean() {
+  local wt gd p
+  wt=$(ad_worktree "${1:-.}")
+  gd=$(git -C "$wt" rev-parse --absolute-git-dir)
+  if [ -f "$gd/$MARK" ]; then
+    tac "$gd/$MARK" | while read -r p; do
+      if (cd "$wt" && git apply -R "$p"); then echo "removed patch $(basename "$p")"
+      else ad_say "could not take out $p (edited on top?)"; exit 1; fi
+    done
+    rm -f "$gd/$MARK"
+  fi
+  echo "clean: $(git -C "$wt" status --short | wc -l) changed file(s) left, all yours."
+}
+
+target_of() { echo "$TARGETS_DIR/$1-target"; }
+
+cmd=$1; shift
+case "$cmd" in
+  clean) clean "${1:-.}" ;;
+  path) echo "$WORKTREES_DIR/${1:?usage: ad-kit path NAME}" ;;
+  list)
+    G worktree list --porcelain | awk '/^worktree /{p=substr($0,10)} /^branch /{print p"\t"substr($0,19)} /^detached/{print p"\t(detached)"}' |
+    while IFS=$'\t' read -r p b; do
+      [ "$p" = "$PROJECT_ROOT" ] && continue
+      n=$(basename "$p"); t=$(target_of "$n")
+      size=$( [ -d "$t" ] && du -sh "$t" 2>/dev/null | cut -f1 || echo -)
+      dirty=$( [ -n "$(git -C "$p" status --porcelain 2>/dev/null)" ] && echo dirty || echo clean)
+      printf '%-28s %-28s %-6s %s\n' "$n" "$b" "$size" "$dirty"
+    done ;;
+  rm)
+    name=${1:?usage: ad-kit rm NAME [--force]}; force=${2:-}
+    wt=$WORKTREES_DIR/$name
+    [ -d "$wt" ] || ad_die "no worktree $wt"
+    clean "$wt" >/dev/null || true
+    if [ -n "$(git -C "$wt" status --porcelain)" ] && [ "$force" != --force ]; then
+      ad_die "$wt has uncommitted work; commit it or use --force"
+    fi
+    ahead=$(G rev-list --count "$BASE_REF..$name" 2>/dev/null || echo 1)
+    G worktree remove --force "$wt"
+    rm -rf "$(target_of "$name")"
+    if [ "$ahead" = 0 ]; then G branch -D "$name" >/dev/null; echo "removed $wt, its output dir and the merged branch $name"
+    else echo "removed $wt and its output dir (branch $name kept: $ahead commit(s) not in $BASE_REF)"; fi ;;
+  new)
+    name=${1:?usage: ad-kit new NAME}; shift
+    base=$BASE_REF; patches=1
+    while [ $# -gt 0 ]; do
+      case $1 in --base) base=$2; shift ;; --no-patches) patches=0 ;; *) ad_die "unknown option $1" ;; esac; shift
+    done
+    case $name in *[!A-Za-z0-9._-]*) ad_die "task name: letters, digits, . _ - only" ;; esac
+    wt=$WORKTREES_DIR/$name
+    [ ! -e "$wt" ] || ad_die "$wt exists"
+    mkdir -p "$WORKTREES_DIR"
+    free=$(ad_free_gb "$WORKTREES_DIR")
+    [ "$free" -ge $((DISK_FLOOR_GB + KIT_NEED_GB)) ] || ad_die "only ${free} GB free; need $((DISK_FLOOR_GB + KIT_NEED_GB)) (floor $DISK_FLOOR_GB + $KIT_NEED_GB for a build dir). Run ad-reap."
+    t0=$(date +%s.%N)
+    if [ "$FETCH" = 1 ] && [[ $base == */* ]] && G remote | grep -qx "${base%%/*}"; then
+      G fetch -q "${base%%/*}" "${base#*/}" || ad_say "fetch failed, using the local $base"
+    fi
+    G worktree add -q -b "$name" "$wt" "$base"
+    st=$(ad_wt_state "$wt")
+    target=""
+    {
+      echo "# sourced by ad-build and friends: this worktree's own environment"
+      if [ -n "$TARGET_ENV" ]; then target=$(target_of "$name"); echo "export $TARGET_ENV=$(printf %q "$target")"; fi
+      for kv in "${WT_ENV[@]}"; do echo "export $kv"; done
+    } > "$st/env"
+    gd=$(git -C "$wt" rev-parse --absolute-git-dir)
+    pnote="none"
+    if [ $patches = 1 ] && [ ${#KIT_PATCHES[@]} -gt 0 ]; then
+      pnote=""
+      for p in "${KIT_PATCHES[@]}"; do
+        if (cd "$wt" && git apply --check "$p" 2>/dev/null && git apply "$p"); then
+          echo "$p" >> "$gd/$MARK"; pnote="$pnote $(basename "$p")"
+        else
+          pnote="$pnote $(basename "$p")(DOES NOT APPLY)"
+        fi
+      done
+      install_guard
+    fi
+    secs=$(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1f", b-a}')
+    cat <<R
+ad-kit: ready in ${secs}s
+  worktree  $wt  (branch $name from $base@$(git -C "$wt" rev-parse --short HEAD))
+  output    ${target:-(TARGET_ENV is empty: the build tool default)}
+  env       $st/env  (sourced by ad-build)
+  patches  ${pnote}  (local only; ad-kit clean before committing)
+  done:     ad-kit rm $name
+R
+    ;;
+  *) ad_die "unknown command $cmd (see --help)" ;;
+esac

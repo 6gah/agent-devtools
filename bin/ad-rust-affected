@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""ad-rust-affected: run only the Rust tests a diff touches.
+
+  ad-rust-affected [-C WORKTREE] [--base REF] [--list] [--wide] [--rdeps] [--features F] [--profile P] [-- EXTRA cargo-test args]
+
+Takes the files changed against REF (default: merge-base with BASE_REF, so
+committed work, uncommitted work and new files all count) and maps
+  file -> crate (nearest Cargo.toml; the root package for src/)
+       -> test target:  tests/NAME.rs  -> --test NAME
+                        src/a/b.rs     -> --lib, filtered to module path `a::b`
+                        lib.rs, main.rs, mod.rs of a crate root, Cargo.toml, build.rs -> the crate's whole --lib and --bins
+Docs, images and scripts that no crate owns run nothing. --wide runs each
+touched crate's whole lib and integration tests; --rdeps adds every workspace
+crate that depends on a touched one (its lib only). --list prints the plan and
+exits. Runs through `ad-build cargo-test`, so the tests compile under the build
+lock and run outside it, and the failure file applies.
+
+Why: measured on an 875-test crate, the affected tests of a one-file change ran in
+1.8 s against 13 s for the crate's whole lib (already built both times).
+The module filter finds tests written in that module; a test elsewhere that
+uses it is what --rdeps / --wide are for.
+"""
+import argparse, json, os, subprocess, sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def run(cmd, cwd, **kw):
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, **kw)
+
+
+def sections(text):
+    """diff text -> {path: normalized body} (index lines dropped)."""
+    out = {}
+    for part in text.split('diff --git ')[1:]:
+        head, _, body = part.partition('\n')
+        path = head.split(' b/')[-1].strip()
+        out[path] = '\n'.join(l for l in body.splitlines() if not l.startswith('index '))
+    return out
+
+
+def base_ref(wt):
+    """BASE_REF from agentdev.conf (via the shared loader), else origin/main."""
+    r = run(['bash', '-c', '. "$1/../lib/agentdev.sh"; ad_load; echo "$BASE_REF"', '_', str(HERE)], wt)
+    return r.stdout.strip().splitlines()[-1] if r.returncode == 0 and r.stdout.strip() else 'origin/main'
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument('-C', dest='wt', default='.')
+    ap.add_argument('--base'); ap.add_argument('--list', action='store_true')
+    ap.add_argument('--wide', action='store_true'); ap.add_argument('--rdeps', action='store_true')
+    ap.add_argument('--features', default='')
+    ap.add_argument('--profile', default='')
+    ap.add_argument('rest', nargs=argparse.REMAINDER)
+    a = ap.parse_args()
+    wt = Path(run(['git', 'rev-parse', '--show-toplevel'], a.wt).stdout.strip())
+    base = a.base or run(['git', 'merge-base', 'HEAD', base_ref(wt)], wt).stdout.strip() or 'HEAD'
+    files = set(run(['git', 'diff', '--name-only', base], wt).stdout.split())
+    files |= set(run(['git', 'ls-files', '--others', '--exclude-standard'], wt).stdout.split())
+    meta = json.loads(run(['cargo', 'metadata', '--no-deps', '--format-version', '1', '--offline'], wt).stdout)
+    pkgs = [p for p in meta['packages']]
+    root = wt.resolve()
+    by_dir = {Path(p['manifest_path']).parent.resolve(): p for p in pkgs}
+
+    def owner(rel):
+        d = (root / rel).parent
+        while d != root.parent and str(d).startswith(str(root)):
+            if d in by_dir:
+                return by_dir[d], d
+            d = d.parent
+        return None, None
+
+    plan = {}  # package name -> dict(lib=bool|set of filters, tests=set, bins=bool)
+    notes = []
+    for rel in sorted(files):
+        pkg, d = owner(rel)
+        if not pkg:
+            continue
+        sub = (root / rel).relative_to(d)
+        parts = sub.parts
+        entry = plan.setdefault(pkg['name'], {'filters': set(), 'whole': False, 'tests': set(), 'why': []})
+        if parts[0] == 'tests' and sub.suffix == '.rs':
+            name = sub.stem if len(parts) == 2 else parts[1]
+            entry['tests'].add(name); entry['why'].append(rel)
+        elif parts[0] == 'src' and sub.suffix == '.rs':
+            if sub.name in ('lib.rs', 'main.rs') and len(parts) == 2:
+                entry['whole'] = True
+            else:
+                mod = list(parts[1:-1]) + ([] if sub.stem in ('mod',) else [sub.stem])
+                if not mod:
+                    entry['whole'] = True
+                else:
+                    entry['filters'].add('::'.join(mod))
+            entry['why'].append(rel)
+        elif sub.name in ('Cargo.toml', 'build.rs'):
+            entry['whole'] = True; entry['why'].append(rel)
+        elif parts[0] in ('benches', 'examples'):
+            pass
+        else:
+            plan.pop(pkg['name'], None) if not (entry['filters'] or entry['whole'] or entry['tests']) else None
+    plan = {k: v for k, v in plan.items() if v['filters'] or v['whole'] or v['tests']}
+    if a.rdeps and plan:
+        names = set(plan)
+        for p in pkgs:
+            deps = {d['name'] for d in p['dependencies'] if d.get('path')}
+            if p['name'] not in plan and deps & names:
+                plan[p['name']] = {'filters': set(), 'whole': True, 'tests': set(), 'why': ['(depends on ' + ', '.join(sorted(deps & names)) + ')'], 'libonly': True}
+    if not plan:
+        print(f'ad-rust-affected: no changed file belongs to a crate with tests (vs {base[:9]}); nothing to run.')
+        return 0
+    cmds = []
+    prof = ['--profile', a.profile] if a.profile else []
+    for name, e in sorted(plan.items()):
+        feat = ['--features', a.features] if a.features and not e.get('libonly') else []
+        if a.wide or e['whole']:
+            if e.get('libonly'):
+                cmds.append([*prof, '-p', name, '--lib', *feat])
+            else:
+                cmds.append([*prof, '-p', name, *feat])
+        else:
+            if e['filters']:
+                cmds.append([*prof, '-p', name, '--lib', *feat, '--', *sorted(e['filters'])])
+            for t in sorted(e['tests']):
+                cmds.append([*prof, '-p', name, '--test', t, *feat])
+    print(f'ad-rust-affected: {len(files)} changed file(s) vs {base[:9]} -> {len(plan)} crate(s)')
+    for name, e in sorted(plan.items()):
+        what = 'whole crate' if (a.wide or e['whole']) else ', '.join(sorted(e['filters']) + [f'test {t}' for t in sorted(e['tests'])])
+        print(f'  {name}: {what}   <- {", ".join(e["why"][:4])}')
+    if a.list:
+        for c in cmds:
+            print('  ad-build cargo-test ' + ' '.join(c))
+        return 0
+    rc = 0
+    for c in cmds:
+        extra = [x for x in a.rest if x != '--']
+        r = subprocess.run([str(HERE / 'ad-build'), '-C', str(wt), 'cargo-test', *c, *(['--', *extra] if extra and '--' not in c else extra if extra else [])])
+        rc = rc or r.returncode
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main())

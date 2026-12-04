@@ -1,0 +1,84 @@
+#!/bin/bash
+# ywincheck WORKTREE [-p CRATE]... [--workspace] [--list]    does the Yapfast workspace still compile for Windows?
+#   `cargo check --target x86_64-pc-windows-msvc` in the environment of scripts/release-env (cargo-xwin 0.24.2 in devtools/wintools/bin, its MSVC CRT + Windows
+#   SDK in wintools/xwin-cache, downloaded on the first run; clang-cl/lld from /usr/bin) in the worktree, under the
+#   machine's build lock (ad-lock, -j 6, own shared target $YAPFAST_SRC/wincheck-target, sccache as everywhere).
+#   Prints errors only: `file:line: message`, then one summary line. Nothing is linked, run or installed.
+#   Default crates: the ones that hold cfg(windows) code (found with git grep in the worktree). -p picks crates,
+#   --workspace checks them all, --list prints what would be checked. The first run in a new target dir compiles every
+#   dependency for Windows (minutes to an hour on a busy PC); later runs only recompile what changed.
+#   The rust-std for the target is added with rustup when missing. Log: WORKTREE/.local/ywincheck.log.
+# Env: YWIN_TARGET target dir, YWIN_JOBS (6).   Exit: 0 ok, 1 errors, 2 usage/setup.
+# [examples/yapfast] Reference copy of a tool from the Yapfast setup this repo grew out of. Paths are
+# generalized (YAPFAST_SRC = folder of worktrees, YAPFAST_WORK = scratch/tools folder); it calls tools that are
+# not in this repo (ydt: a private devtools patch; scripts/ui-session: Yapfast's own headless test display).
+# Read it for the pattern; it does not run as-is outside that setup.
+YAPFAST_SRC=${YAPFAST_SRC:-$HOME/src/yapfast-src}
+YAPFAST_WORK=${YAPFAST_WORK:-$HOME/src/yapfast-work}
+set -uo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+WINTOOLS=$HERE/../wintools
+TARGET=x86_64-pc-windows-msvc
+wt=""; pk=(); all=0; list=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) awk 'NR>1 && /^#/{sub(/^# ?/,""); print; next} NR>1{exit}' "$0"; exit 0 ;;
+    -p) pk+=(-p "$2"); shift ;;
+    --workspace) all=1 ;; --list) list=1 ;;
+    -*) echo "ywincheck: unknown option $1 (see --help)" >&2; exit 2 ;;
+    *) wt=$1 ;;
+  esac
+  shift
+done
+[ -n "$wt" ] || { echo "usage: ywincheck WORKTREE [-p CRATE]... (see --help)" >&2; exit 2; }
+wt=$(cd "$wt" && git rev-parse --show-toplevel) || exit 2
+cd "$wt" || exit 2
+
+# crates with Windows-only code
+if [ ${#pk[@]} -eq 0 ] && [ $all = 0 ]; then
+  mapfile -t dirs < <(git grep -lE 'cfg\((all\(|any\(|not\()?(windows|target_os *= *"windows")' -- 'crates/*.rs' 'src/*.rs' 'vendor/*.rs' 2>/dev/null \
+    | grep -E '^(crates|vendor)/' | cut -d/ -f1-2 | sort -u)
+  for d in "${dirs[@]}"; do
+    n=$(sed -n 's/^name *= *"\(.*\)"/\1/p' "$d/Cargo.toml" 2>/dev/null | head -1)
+    [ -n "$n" ] && grep -E '^members *=' Cargo.toml | grep -q "\"$d\"" && pk+=(-p "$n")      # workspace members only
+  done
+  grep -rlE 'cfg\((all\(|any\()?(windows|target_os *= *"windows")' src 2>/dev/null | head -1 | grep -q . && pk+=(-p yapfast)
+fi
+[ $all = 1 ] && pk=(--workspace)
+[ ${#pk[@]} -gt 0 ] || { echo "ywincheck: no crate with cfg(windows) code found; use -p or --workspace" >&2; exit 2; }
+if [ $list = 1 ]; then echo "would check for $TARGET: ${pk[*]}"; exit 0; fi
+
+[ -x "$WINTOOLS/bin/cargo-xwin" ] || { echo "ywincheck: $WINTOOLS/bin/cargo-xwin is missing (v0.24.2 from github.com/rust-cross/cargo-xwin releases)" >&2; exit 2; }
+chan=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml 2>/dev/null | head -1)
+rustup target add ${chan:+--toolchain "$chan"} "$TARGET" >/dev/null 2>&1 || { echo "ywincheck: rustup can't add $TARGET for ${chan:-the default toolchain}" >&2; exit 2; }
+free_g=$(df -BG --output=avail "$HOME" | tail -1 | tr -dc 0-9)
+[ "$free_g" -ge 8 ] || { echo "ywincheck: only ${free_g}G free; the Windows target dir needs room" >&2; exit 2; }
+
+export XWIN_CACHE_DIR=${XWIN_CACHE_DIR:-$WINTOOLS/xwin-cache}
+export CARGO_TARGET_DIR=${YWIN_TARGET:-$YAPFAST_SRC/wincheck-target}
+export CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=${YWIN_JOBS:-6}
+export PATH=$WINTOOLS/bin:$PATH
+# x264-src and ffmpeg-src assemble with nasm; the host has none, the nix store has one: link it into wintools/bin
+if ! command -v nasm >/dev/null; then
+  n=$(printf '%s\n' /nix/store/*-nasm-*/bin/nasm | sort -V | tail -1)
+  [ -x "$n" ] && ln -sf "$n" "$WINTOOLS/bin/nasm" || echo "ywincheck: no nasm on this PC (x264-src and ffmpeg-src need it)" >&2
+fi
+mkdir -p .local; log=.local/ywincheck.log
+echo "ywincheck: cargo check --target $TARGET ${pk[*]} (in $wt)" >&2
+t0=$SECONDS
+# the project's own cross environment (scripts/release-env: cargo-xwin's env + bindgen's --target for thorvg-sys), when the tree has it
+if [ -f scripts/release-env ]; then
+  ad-lock bash -c 'source scripts/release-env "$1" && shift && exec cargo check --target "$@"' _ "$TARGET" "$TARGET" --locked --message-format short "${pk[@]}" > "$log" 2>&1
+else
+  ad-lock cargo xwin check --target "$TARGET" --locked --message-format short "${pk[@]}" > "$log" 2>&1
+fi
+rc=$?
+secs=$((SECONDS - t0))
+errs=$(grep -aE '^[^ ]+:[0-9]+:[0-9]+: (error|warning: unused)' "$log" | grep -E ': error' | sed -E 's/^([^ ]+:[0-9]+):[0-9]+: error(\[[A-Z0-9]+\])?: /\1: /' | sort -u)
+if [ $rc -eq 0 ]; then
+  echo "ywincheck: ok for $TARGET (${pk[*]}), ${secs}s"
+else
+  if [ -n "$errs" ]; then echo "$errs" | head -40; else grep -aE '^(error|Error)' -A4 "$log" | head -25; fi
+  echo "ywincheck: FAILED for $TARGET (${pk[*]}), ${secs}s, full log $wt/$log"
+fi
+exit $((rc == 0 ? 0 : 1))

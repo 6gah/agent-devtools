@@ -1,0 +1,2 @@
+- Merges: turn on `git rerere` first so every resolution is recorded and replayed next time. Commit before any rebase; never reset over uncommitted work.
+- Before calling a branch ready: `ad-conflicts` (clean against main AND against open PRs).

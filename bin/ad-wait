@@ -1,0 +1,54 @@
+#!/bin/bash
+# ad-wait [--tail N] [--slice S] CMD...   run a long command in the background and wait at most S seconds (default 230)
+# ad-wait --wait ID [--tail N]            wait again (at most S seconds) for a job started earlier
+#   finished ok:    "ok (123s)"      failed: the last 30 lines (--tail N), then "FAIL exit N (123s)"
+#   still running:  "running (230s) id=ID: call  ad-wait --wait ID  again"   (exit 75)
+# Why the slice: coding agents keep a short-lived prompt cache (about 5 minutes for sub-agents). One tool call
+# that blocks longer than that makes the agent's whole context get re-sent at full price on the next turn. In one
+# measured week, waits like that were 27.7% of ALL usage. Returning within ~4 minutes and calling --wait again
+# keeps the cache warm for the price of one tiny turn. No polling loop, no background-job bookkeeping in the agent.
+# Note: with `bash -c 'a; b'` only b's status is reported; join steps with && or start with `set -e` (a warning
+# is printed for a ';' without set -e). Full output: RUN_DIR/wait/ID.log. Exit code = the command's.
+set -uo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+export AD_TOOL=ad-wait
+# shellcheck source=../lib/agentdev.sh
+. "$HERE/../lib/agentdev.sh"
+tail=30; slice=${AD_WAIT_SLICE:-230}; id=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) ad_help "$0"; exit 0 ;;
+    --tail) tail=$2; shift 2 ;;
+    --slice) slice=$2; shift 2 ;;
+    --wait) id=$2; shift 2 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+ad_load
+D=$RUN_DIR/wait; mkdir -p "$D"
+if [ -z "$id" ]; then
+  [ $# -gt 0 ] || { echo "usage: ad-wait [--tail N] CMD...   (see --help)" >&2; exit 2; }
+  case "$1" in bash|sh|zsh|*/bash|*/sh|*/zsh)
+    case "${2:-}" in -c|-lc|-ec)
+      case "${3:-}" in *"set -e"*|*"set -o errexit"*) ;; *";"*)
+        ad_say "warning: the -c string has ';' and no 'set -e': only the LAST command's status is reported" ;;
+      esac ;;
+    esac ;;
+  esac
+  id=$(date +%H%M%S)-$$
+  date +%s > "$D/$id.start"
+  ( "$@" >"$D/$id.log" 2>&1 </dev/null; echo $? > "$D/$id.rc" ) &
+  disown
+fi
+[ -f "$D/$id.start" ] || { echo "no such job: $id" >&2; exit 2; }
+start=$(cat "$D/$id.start"); end=$(( $(date +%s) + slice ))
+while [ ! -f "$D/$id.rc" ] && [ "$(date +%s)" -lt "$end" ]; do sleep 2; done
+secs=$(( $(date +%s) - start ))
+if [ ! -f "$D/$id.rc" ]; then
+  echo "running (${secs}s) id=$id: call  ad-wait --wait $id  again"
+  exit 75
+fi
+rc=$(cat "$D/$id.rc")
+if [ "$rc" -eq 0 ]; then echo "ok (${secs}s)"; else tail -n "$tail" "$D/$id.log"; echo "FAIL exit $rc (${secs}s), full log: $D/$id.log"; fi
+exit "$rc"

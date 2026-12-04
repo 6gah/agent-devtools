@@ -1,0 +1,20 @@
+# agent-build.slice: every agent build runs in here (ad-build wraps it in `systemd-run --user --scope --slice=...`),
+# so runaway builds are slowed and then killed INSIDE the slice instead of freezing the whole machine.
+# Install:  cp agent-build.slice ~/.config/systemd/user/ && systemctl --user daemon-reload
+# Also turn on systemd-oomd (sudo systemctl enable --now systemd-oomd) for the pressure kill below.
+# Numbers are for a 15 GB machine: builds share 10 GB, leaving ~5 GB for the desktop and the agents themselves.
+# Scale MemoryHigh/MemoryMax to about 60/67 percent of your RAM.
+[Unit]
+Description=Agent builds and tests: memory-capped so they cannot freeze the machine
+
+[Slice]
+# past MemoryHigh the kernel throttles and reclaims the slice; at MemoryMax it OOM-kills a compiler in it
+MemoryHigh=9G
+MemoryMax=10G
+MemorySwapMax=3G
+# builds yield CPU and disk to the desktop and to the agents' own shells
+CPUWeight=50
+IOWeight=50
+# systemd-oomd kills the slice's biggest process when it spends 70% of its time stalled on memory
+ManagedOOMMemoryPressure=kill
+ManagedOOMMemoryPressureLimit=70%

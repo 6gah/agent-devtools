@@ -1,0 +1,72 @@
+# agentdev.conf: copy to your project's main checkout as agentdev.conf (or .agentdev.conf). Plain bash, sourced.
+# Every linked worktree finds it there. Everything is optional; the defaults are shown.
+
+# The main checkout. Default: the git repo this file sits in.
+# PROJECT_ROOT=$HOME/src/myproject
+
+# Where ad-kit puts task worktrees, and where each one's build output dir goes (NAME-target).
+# WORKTREES_DIR=$(dirname "$PROJECT_ROOT")/myproject-worktrees
+# TARGETS_DIR=$WORKTREES_DIR
+
+# The variable that points a build at its own output dir. CARGO_TARGET_DIR for Rust; leave empty for none.
+# TARGET_ENV=CARGO_TARGET_DIR
+
+# What new task branches start from (fetched first when it names a remote).
+# BASE_REF=origin/main
+# FETCH=1
+
+# Build and test commands (arrays). ad-build build -> BUILD_CMD; ad-build test -> TEST_COMPILE_CMD under the lock,
+# then TEST_CMD outside it. With TEST_COMPILE_CMD empty, TEST_CMD runs under the lock.
+# BUILD_CMD=(cargo build)
+# TEST_COMPILE_CMD=(cargo test --no-run)
+# TEST_CMD=(cargo test)
+# BUILD_ENV=(CARGO_BUILD_JOBS=12)              # exported for every ad-build run
+
+# The build lock. One slot by default. A second slot is only used while the machine has LOCK2_MIN_FREE_MB free,
+# and then with LOCK2_ENV (fewer jobs).
+# LOCK_PATH=${XDG_STATE_HOME:-$HOME/.local/state}/agentdev/build.lock
+# LOCK2_PATH=${XDG_STATE_HOME:-$HOME/.local/state}/agentdev/build.lock2
+# LOCK2_MIN_FREE_MB=6000
+# LOCK2_ENV=(CARGO_BUILD_JOBS=6)
+
+# The memory-capped systemd user slice (systemd/agent-build.slice). auto = use it when systemd --user is there.
+# SLICE=agent-build.slice
+# USE_SLICE=auto
+
+# Failure summary for ad-build (gets: LOG --worktree WT --command TEXT --seconds N --out FILE). Empty = last 40 lines.
+# SNAPSHOT_CMD=ad-rust-snap
+
+# Disk: ad-kit refuses below DISK_FLOOR_GB + KIT_NEED_GB free. ad-reap's idle threshold in days.
+# DISK_FLOOR_GB=20
+# KIT_NEED_GB=8
+# REAP_DAYS=14
+
+# Extra lines for each task worktree's env file (sourced by ad-build/ad-gate), e.g. no audio, a private display.
+# WT_ENV=("PIPEWIRE_REMOTE=/nonexistent" "PULSE_SERVER=unix:/nonexistent")
+
+# Local-only patches ad-kit applies to every new worktree (debug hooks, rich fixture data). Absolute paths.
+# A pre-commit hook refuses commits while they are in; `ad-kit clean` takes them out.
+# KIT_PATCHES=("$HOME/src/myproject-dev/devtools.patch")
+
+# ad-gate steps: "name|kind|command", kind = plain | lint | test. Commands run with bash in the worktree.
+# GATE_STEPS=(
+#   "fmt|plain|cargo fmt --all -- --check"
+#   "clippy|lint|ad-build run cargo clippy --workspace --all-targets -- -D warnings"
+#   "test|test|ad-build cargo-test --workspace"
+# )
+# GATE_QUICK_STEPS=(
+#   "fmt|plain|cargo fmt --all -- --check"
+#   "test (your diff)|test|ad-rust-affected"
+# )
+# KNOWN_FAILURES=$PROJECT_ROOT/.agentdev/known-failures.txt
+
+# ad-conflicts: the GitHub repo PRs come from (default: what gh finds), your commit email, branches to leave out.
+# GH_REPO=owner/repo
+# AUTHOR_EMAIL=you@example.com
+# SKIP_BRANCHES='^(personal-|scratch-)'
+
+# ad-brief: where standard.md and topic files live.
+# BRIEF_DIR=$PROJECT_ROOT/.agentdev/briefs
+
+# Per-user scratch (ad-wait logs, ad-peek previews). RAM-backed by default; it is wiped on reboot.
+# RUN_DIR=${XDG_RUNTIME_DIR:-/tmp}/agentdev-$(id -u)

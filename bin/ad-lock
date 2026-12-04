@@ -1,0 +1,41 @@
+#!/bin/bash
+# ad-lock CMD...   run CMD while holding one of the machine's build slots.
+#   Slot 1 = LOCK_PATH. Slot 2 = LOCK2_PATH (optional): only taken while MemAvailable >= LOCK2_MIN_FREE_MB, and then
+#   with LOCK2_ENV set (default CARGO_BUILD_JOBS=6), so a second build can start on a quiet machine but two builds
+#   can never push it out of memory.
+#   Re-entrant: inside a command that already holds a slot (AD_LOCK_HELD is set), CMD just runs. A script that
+#   calls ad-build which calls ad-lock never deadlocks on itself.
+#   flock -o: the lock fd is closed in CMD's children, so a daemon a build starts (sccache, gradle, a language
+#   server) can never inherit the lock and hold it forever.
+#   AD_LOCK_STAMP=FILE: write the time the slot was taken to FILE (ad-build uses it to report the wait).
+# Note: flock is not first-come-first-served. With many waiters, any of them can win.
+set -uo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+export AD_TOOL=ad-lock
+# shellcheck source=../lib/agentdev.sh
+. "$HERE/../lib/agentdev.sh"
+case "${1:-}" in -h|--help|"") ad_help "$0"; exit 2 ;; esac
+ad_load
+
+if [ -n "${AD_LOCK_HELD:-}" ]; then exec "$@"; fi
+mkdir -p "$(dirname "$LOCK_PATH")"; touch "$LOCK_PATH"
+[ -n "$LOCK2_PATH" ] && { mkdir -p "$(dirname "$LOCK2_PATH")"; touch "$LOCK2_PATH"; }
+
+# runs inside the flock: stamp, then become CMD
+# shellcheck disable=SC2016  # expanded by the inner bash, not here
+inner='[ -n "${AD_LOCK_STAMP:-}" ] && date +%s.%N > "$AD_LOCK_STAMP"; exec "$@"'
+BUSY=175   # flock's exit code when the slot is taken (not 1, which CMD may return)
+
+if [ -z "$LOCK2_PATH" ]; then
+  AD_LOCK_HELD=1 AD_LOCK_SLOT=1 exec flock -o "$LOCK_PATH" bash -c "$inner" _ "$@"
+fi
+while :; do
+  AD_LOCK_HELD=1 AD_LOCK_SLOT=1 flock -n -E $BUSY -o "$LOCK_PATH" bash -c "$inner" _ "$@"; rc=$?
+  [ $rc != $BUSY ] && exit $rc
+  avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+  if [ "$avail" -ge "$LOCK2_MIN_FREE_MB" ]; then
+    env "${LOCK2_ENV[@]}" AD_LOCK_HELD=1 AD_LOCK_SLOT=2 flock -n -E $BUSY -o "$LOCK2_PATH" bash -c "$inner" _ "$@"; rc=$?
+    [ $rc != $BUSY ] && exit $rc
+  fi
+  sleep 3
+done

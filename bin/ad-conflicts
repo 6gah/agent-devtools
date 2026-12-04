@@ -1,0 +1,137 @@
+#!/bin/bash
+# ad-conflicts [--all] [--since DAYS] [--skip REGEX] [BRANCH...]   which local branches conflict with main and with open PRs
+#   Branches = checked out in a worktree of the project, tip authored by you (AUTHOR_EMAIL, default git's user.email),
+#   not merged into BASE_REF. For each: `git merge-tree --write-tree BASE BRANCH`, then the same against every open PR
+#   head of the GitHub repo (GH_REPO, default the one gh finds; heads fetched to refs/adconf/pr/N; PRs whose files don't
+#   overlap the branch's are skipped, so it is fast). Prints  branch | vs main | conflicting PRs  for the rows that
+#   conflict, plus a count of clean ones (--all prints every row). --since DAYS keeps branches whose tip is newer.
+#   --skip REGEX (or SKIP_BRANCHES in agentdev.conf) leaves out private branches.
+#   A PR is blamed only for conflicts that are neither its own against main nor the branch's own against main.
+# Why: with ten agents each on a branch, two of them editing the same file is normal. Finding out at merge time costs a
+#   rebase under pressure; this finds it while both are still fresh. Needs git 2.38+ (merge-tree --write-tree) and gh.
+set -uo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+export AD_TOOL=ad-conflicts
+# shellcheck source=../lib/agentdev.sh
+. "$HERE/../lib/agentdev.sh"
+case "${1:-}" in -h|--help) ad_help "$0"; exit 0 ;; esac
+ad_load
+[ -n "${PROJECT_ROOT:-}" ] || ad_die "no project"
+AD_REPO=$PROJECT_ROOT AD_BASE=$BASE_REF AD_AUTHOR=${AUTHOR_EMAIL:-} AD_GH_REPO=${GH_REPO:-} AD_SKIP=${SKIP_BRANCHES:-} \
+  exec python3 -I - "$@" <<'PY'
+import json, re, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
+import os
+REPO = os.environ["AD_REPO"]
+REMOTE, MAIN = os.environ["AD_BASE"].split("/", 1) if "/" in os.environ["AD_BASE"] else ("origin", os.environ["AD_BASE"])
+OWNER_EMAIL = os.environ.get("AD_AUTHOR") or subprocess.run(["git", "-C", REPO, "config", "user.email"], capture_output=True, text=True).stdout.strip()
+GH_REPO = os.environ.get("AD_GH_REPO", "")
+show_all, since, skip, only = False, None, os.environ.get("AD_SKIP") or r"(?!)", []
+a = sys.argv[1:]
+while a:
+    x = a.pop(0)
+    if x == "--all": show_all = True
+    elif x == "--since": since = float(a.pop(0))
+    elif x == "--skip": skip = a.pop(0)
+    else: only.append(x)
+
+def git(*args, check=False):
+    return subprocess.run(["git", "-C", REPO, *args], capture_output=True, text=True)
+
+r = git("fetch", REMOTE, MAIN, "-q")
+if r.returncode:
+    print(f"fetch {REMOTE} {MAIN} failed:", r.stderr.strip()[:200]); sys.exit(2)
+pr = subprocess.run(["gh", "pr", "list", *(["-R", GH_REPO] if GH_REPO else []), "--state", "open", "--limit", "300", "--json",
+                     "headRefName,number,headRepositoryOwner"], capture_output=True, text=True)
+if pr.returncode:
+    print("gh pr list failed:", pr.stderr.strip()[:200]); sys.exit(2)
+prs = json.loads(pr.stdout)
+refspecs = [f"+refs/pull/{p['number']}/head:refs/adconf/pr/{p['number']}" for p in prs]
+for i in range(0, len(refspecs), 60):
+    r = git("fetch", REMOTE, "-q", "--no-tags", *refspecs[i:i + 60])
+    if r.returncode:
+        print("fetch PR heads failed:", r.stderr.strip()[:200])
+pr_sha = {}
+for p in prs:
+    s = git("rev-parse", "-q", "--verify", f"refs/adconf/pr/{p['number']}")
+    if s.returncode == 0:
+        pr_sha[p["number"]] = s.stdout.strip()
+main = git("rev-parse", f"{REMOTE}/{MAIN}").stdout.strip()
+
+# local owner branches in worktrees
+branches = []
+wt = git("worktree", "list", "--porcelain").stdout.split("\n\n")
+for block in wt:
+    m = re.search(r"^branch refs/heads/(.+)$", block, re.M)
+    if m:
+        branches.append(m.group(1))
+branches = sorted(set(branches))
+info = {}
+for b in branches:
+    if only and b not in only: continue
+    if not only and re.search(skip, b): continue
+    out = git("log", "-1", "--format=%H|%ae|%ct", b).stdout.strip().split("|")
+    if len(out) != 3 or out[1] != OWNER_EMAIL: continue
+    if git("merge-base", "--is-ancestor", b, main).returncode == 0: continue
+    if since is not None and time.time() - int(out[2]) > since * 86400: continue
+    info[b] = out[0]
+
+def files(base, tip):
+    return set(git("diff", "--name-only", base, tip).stdout.split())
+
+main_files_cache = {}
+def pr_files(n):
+    if n not in main_files_cache:
+        mb = git("merge-base", main, pr_sha[n]).stdout.strip()
+        main_files_cache[n] = files(mb, pr_sha[n]) if mb else set()
+    return main_files_cache[n]
+for n in pr_sha: pr_files(n)
+# files each PR already conflicts on against main alone: a branch is only blamed for conflicts beyond those
+pr_vs_main = {}
+
+def conflicts(x, y):
+    """None when the merge is clean, else the list of conflicted files."""
+    r = git("merge-tree", "--write-tree", "--name-only", x, y)
+    if r.returncode == 0: return None
+    lines = r.stdout.splitlines()[1:]
+    files_ = []
+    for l in lines:
+        if not l: break
+        files_.append(l)
+    return files_ or ["?"]
+
+with ThreadPoolExecutor(8) as ex:
+    for n, c in zip(list(pr_sha), ex.map(lambda n: conflicts(main, pr_sha[n]), list(pr_sha))):
+        pr_vs_main[n] = set(c or [])
+
+def check(b):
+    tip = info[b]
+    c = conflicts(main, tip)
+    own = set(c or [])
+    vs_main = "clean" if c is None else f"CONFLICT {len(c)} file(s): " + ", ".join(sorted(set(x.split('/')[-1] for x in c))[:3])
+    mb = git("merge-base", main, tip).stdout.strip()
+    bf = files(mb, tip)
+    hit = []
+    for p in prs:
+        n = p["number"]
+        if n not in pr_sha: continue
+        if p["headRefName"] == b: continue  # the branch's own PR
+        sha = pr_sha[n]
+        if not (bf & pr_files(n)): continue
+        if git("merge-base", "--is-ancestor", sha, tip).returncode == 0: continue
+        if git("merge-base", "--is-ancestor", tip, sha).returncode == 0: continue
+        c = conflicts(sha, tip)
+        new = sorted(set(c or []) - pr_vs_main[n] - own)
+        if new: hit.append(f"#{n}({', '.join(x.split('/')[-1] for x in new[:2])}{'+' if len(new) > 2 else ''})")
+    return b, vs_main, hit
+
+with ThreadPoolExecutor(8) as ex:
+    rows = list(ex.map(check, sorted(info)))
+bad = [r for r in rows if r[1] != "clean" or r[2]]
+shown = rows if show_all else bad
+w = max([len(r[0]) for r in shown] + [6])
+print(f"{'branch'.ljust(w)} | vs main | conflicting PRs")
+for b, m, h in shown:
+    print(f"{b.ljust(w)} | {m} | {' '.join(h[:8]) + (f' +{len(h) - 8} more' if len(h) > 8 else '') or '-'}")
+print(f"{len(rows)} branch(es) checked against main and {len(pr_sha)} open PRs; {len(rows) - len(bad)} clean{'' if show_all else ' (not shown, --all lists them)'}")
+PY

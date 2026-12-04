@@ -1,0 +1,32 @@
+#!/bin/bash
+# ad-watch [WORKTREE...]   a live terminal view of what the agents are writing right now
+#   Every 3 s: the most recently saved changed file across all of the project's worktrees (or the ones given),
+#   with its diff. Leave it open in a side terminal to see which agent is doing what without asking any of them.
+set -uo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+export AD_TOOL=ad-watch
+# shellcheck source=../lib/agentdev.sh
+. "$HERE/../lib/agentdev.sh"
+case "${1:-}" in -h|--help) ad_help "$0"; exit 0 ;; esac
+ad_load
+if [ $# -gt 0 ]; then wts=("$@")
+else mapfile -t wts < <(git -C "${PROJECT_ROOT:-.}" worktree list --porcelain | sed -n 's/^worktree //p'); fi
+while true; do
+  best=""; bt=0
+  for w in "${wts[@]}"; do
+    [ -d "$w" ] || continue
+    while read -r f; do
+      [ -f "$w/$f" ] || continue
+      t=$(stat -c %Y "$w/$f"); [ "$t" -gt "$bt" ] && { bt=$t; best="$w|$f"; }
+    done < <(git -C "$w" diff --name-only 2>/dev/null)
+  done
+  clear
+  if [ -n "$best" ]; then
+    w=${best%%|*}; f=${best#*|}
+    printf '\e[1;33m%s\e[0m  \e[36m%s\e[0m  \e[2m(%s)\e[0m\n\n' "$(basename "$w")" "$f" "$(date -d "@$bt" +%H:%M:%S)"
+    git -C "$w" --no-pager diff --color=always -U4 -- "$f" | tail -n $(( $(tput lines) - 3 ))
+  else
+    echo "waiting for the agents to write something..."
+  fi
+  sleep 3
+done

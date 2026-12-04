@@ -1,0 +1,16 @@
+#!/bin/sh
+# rustc-sccache-wrapper: cargo's build.rustc-wrapper that makes ONE sccache cache work across many worktrees.
+#   Put it in ~/.cargo/config.toml:   [build]  rustc-wrapper = "/path/to/agent-devtools/bin/rustc-sccache-wrapper"
+# The trap it fixes: sccache puts every CARGO_* environment variable into a crate's cache key. A per-worktree
+# CARGO_TARGET_DIR (which you want, so agents don't clobber each other's builds) therefore made EVERY crate miss
+# across worktrees: measured 0 hits of 746 compile requests. rustc never reads these variables, so unsetting them
+# is safe; with them unset a second worktree hit 80-85% of its dependency crates.
+# Falls back to plain rustc if sccache is missing: a missing cache must never break a build.
+# Off for one run: RUSTC_WRAPPER= (empty) or AD_SCCACHE=0.
+SCCACHE=${SCCACHE_BIN:-$(command -v sccache 2>/dev/null)}
+if [ "${AD_SCCACHE:-1}" = 0 ] || [ -z "$SCCACHE" ] || [ ! -x "$SCCACHE" ]; then exec "$@"; fi
+unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_JOBS CARGO_TERM_COLOR CARGO_TERM_PROGRESS_WHEN CARGO_TERM_PROGRESS_WIDTH
+# Run the sccache server as its own user service (outside any flock); a server spawned by a build can inherit
+# the build lock's file descriptor and hold the lock for as long as it lives.
+export SCCACHE_IDLE_TIMEOUT="${SCCACHE_IDLE_TIMEOUT:-14400}"
+exec "$SCCACHE" "$@"

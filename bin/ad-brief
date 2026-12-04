@@ -1,0 +1,21 @@
+#!/bin/bash
+# ad-brief [TOPIC]   print a task brief skeleton for a new agent: BRIEF_DIR/standard.md, then BRIEF_DIR/TOPIC.md
+#   BRIEF_DIR defaults to PROJECT_ROOT/.agentdev/briefs, then this repo's briefs/ folder. `ad-brief --list` lists topics.
+#   Keep the standard block short (under 40 lines): it is pasted into every agent's first message, so every line is
+#   paid for once per agent. Keep tool usage lines in ONE file so a tool change never leaves stale briefs behind.
+set -uo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+export AD_TOOL=ad-brief
+# shellcheck source=../lib/agentdev.sh
+. "$HERE/../lib/agentdev.sh"
+case "${1:-}" in -h|--help) ad_help "$0"; exit 0 ;; esac
+ad_load
+dir=$BRIEF_DIR; [ -f "$dir/standard.md" ] || dir=$AD_HOME/briefs
+if [ "${1:-}" = --list ]; then for f in "$dir"/*.md; do basename "$f" .md; done | grep -vx standard; exit 0; fi
+echo "TASK: <one line: what, in which worktree/branch, done when ...>"
+cat "$dir/standard.md"
+if [ -n "${1:-}" ]; then
+  [ -f "$dir/$1.md" ] || ad_die "no topic $1 in $dir (ad-brief --list)"
+  cat "$dir/$1.md"
+fi
+echo "- Out of scope: <files you may not change>. Checks to run: <ad-gate --quick | ad-rust-affected>."

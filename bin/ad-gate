@@ -1,0 +1,108 @@
+#!/bin/bash
+# ad-gate [WORKTREE] [--quick]   the "am I done?" gate in one call. Prints ONLY one line per step:
+#     fmt: ok
+#     lint: FAIL (3 errors: src/a.rs:12, src/b.rs:40, ...)
+#     test: ok (1 known failure: net::flaky_dns)
+#   Steps come from GATE_STEPS (or GATE_QUICK_STEPS with --quick) in agentdev.conf, each "name|kind|command":
+#     kind plain   ok / FAIL with the log's last line
+#     kind lint    counts `error: ... --> file:line` style errors (rustc, clippy, gcc-like `file:line: error`)
+#     kind test    names the failing tests (Rust libtest `test X ... FAILED`, pytest `FAILED x::y`, go `--- FAIL: X`)
+#   The command runs with bash in the worktree, with this repo's bin/ on PATH (so `ad-build test` works in it).
+#   Known base failures (things already broken on the base branch, not the agent's fault) are listed in
+#   KNOWN_FAILURES: a test name per line, or "lint-step-name: N base errors". They are tolerated and still shown.
+#   Exit 0 = nothing failed except known ones. Summary and one log per step: WORKTREE/.local/agentdev/gate/.
+# Why: an agent that reads 4,000 lines of clippy and test output to learn "2 tests failed" pays for all of it.
+set -uo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+export AD_TOOL=ad-gate
+# shellcheck source=../lib/agentdev.sh
+. "$HERE/../lib/agentdev.sh"
+quick=0; wt=.
+for a in "$@"; do
+  case "$a" in
+    -h|--help) ad_help "$0"; exit 0 ;;
+    --quick) quick=1 ;;
+    *) wt=$a ;;
+  esac
+done
+wt=$(ad_worktree "$wt"); cd "$wt" || exit 2
+ad_load
+st=$(ad_wt_state "$wt")
+# shellcheck disable=SC1091
+[ -f "$st/env" ] && . "$st/env"
+if [ $quick = 1 ] && [ ${#GATE_QUICK_STEPS[@]} -gt 0 ]; then steps=("${GATE_QUICK_STEPS[@]}"); else steps=("${GATE_STEPS[@]}"); fi
+[ ${#steps[@]} -gt 0 ] || ad_die "no GATE_STEPS in ${AD_CONF:-agentdev.conf}"
+G=$st/gate; rm -rf "$G"; mkdir -p "$G"; summary=$G/summary.txt; : > "$summary"
+bad=0
+
+parse() { # parse KIND STEPNAME LOG -> "n|names|nknown|knownnames|firsterror"
+  python3 -I - "$1" "$2" "$3" "$KNOWN_FAILURES" <<'PY'
+import re, sys
+kind, step, log, known_file = sys.argv[1:5]
+text = open(log, errors="replace").read()
+lines = text.splitlines()
+names, base_errs = [], {}
+try:
+    for l in open(known_file):
+        l = l.strip()
+        if not l or l.startswith("#"):
+            continue
+        m = re.match(r"^(.+?): (\d+) base errors?$", l)
+        if m: base_errs[m.group(1)] = int(m.group(2))
+        else: names.append(l)
+except OSError:
+    pass
+first = next((l[:100] for l in lines if re.match(r"^(error|Error|FAIL|E )", l)), "")
+if kind == "lint":
+    seen, locs = set(), []
+    for i, l in enumerate(lines):
+        m = re.match(r"^(\S+?):(\d+):(?:\d+:)? (?:fatal )?error", l)
+        if m:
+            key = "/".join(m.group(1).split("/")[-2:]) + ":" + m.group(2)
+        elif re.match(r"^error(\[\w+\])?: ", l) and not re.match(r"^error: (could not compile|aborting|process didn't|linking|failed to)", l):
+            key = l[:80]
+            for j in range(i + 1, min(i + 4, len(lines))):
+                mm = re.match(r"^\s*--> (\S+?):(\d+):\d+", lines[j])
+                if mm:
+                    key = "/".join(mm.group(1).split("/")[-2:]) + ":" + mm.group(2); break
+        else:
+            continue
+        if key not in seen:
+            seen.add(key); locs.append(key)
+    tol = base_errs.get(step, 0)
+    print(f"{len(locs)}|{', '.join(locs[:6])}{' ...' if len(locs) > 6 else ''}|{tol}||{first}")
+else:
+    failed = []
+    pats = [r"^test (\S+) \.\.\. FAILED", r"^FAILED (\S+)", r"^--- FAIL: (\S+)"]
+    for p in pats:
+        for m in re.finditer(p, text, re.M):
+            if m.group(1) not in failed: failed.append(m.group(1))
+    def known(n): return any(n == k or n.endswith("::" + k) or n.endswith("." + k) for k in names)
+    new = [n for n in failed if not known(n)]
+    old = [n for n in failed if known(n)]
+    print(f"{len(new)}|{', '.join(new[:4])}{' ...' if len(new) > 4 else ''}|{len(old)}|{', '.join(old)}|{first}")
+PY
+}
+
+for s in "${steps[@]}"; do
+  IFS='|' read -r name kind command <<< "$s"
+  log=$G/$name.log
+  PATH="$HERE:$PATH" bash -c "$command" > "$log" 2>&1 < /dev/null; rc=$?
+  if [ "$kind" = plain ] || [ -z "$kind" ]; then
+    if [ $rc -eq 0 ]; then line="$name: ok"; else line="$name: FAIL ($(grep -v '^\s*$' "$log" | tail -1 | cut -c1-100))"; bad=1; fi
+  else
+    IFS='|' read -r n names nk knames first < <(parse "$kind" "$name" "$log")
+    if [ $rc -eq 0 ]; then line="$name: ok"
+    elif [ "$kind" = lint ]; then
+      if [ "$n" -gt 0 ] && [ "$n" -le "${nk:-0}" ]; then line="$name: ok ($n known: $names)"
+      elif [ "$n" -gt 0 ]; then line="$name: FAIL ($n errors: $names)"; bad=1
+      else line="$name: FAIL (${first:-see $log})"; bad=1; fi
+    else
+      if [ "$n" -gt 0 ]; then line="$name: FAIL ($n failed: $names)"; bad=1
+      elif [ "${nk:-0}" -gt 0 ]; then line="$name: ok ($nk known failure: $knames)"
+      else line="$name: FAIL (${first:-no test result, see $log})"; bad=1; fi
+    fi
+  fi
+  echo "$line" | tee -a "$summary"
+done
+exit $bad

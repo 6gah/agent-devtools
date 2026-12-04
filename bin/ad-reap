@@ -1,0 +1,97 @@
+#!/bin/bash
+# ad-reap [--days N] [--apply] [--all-worktrees]   find the worktrees and build dirs agents left behind; free the disk
+#   Looks at every linked worktree of the project (only the ones under WORKTREES_DIR unless --all-worktrees) and
+#   every NAME-target dir in TARGETS_DIR, and sorts them:
+#     REAP     clean, not in use, and every commit on the branch is already in BASE_REF (`git cherry`, so commits
+#              that landed as cherry-picks or rebases count; a squash merge does not) -> worktree, build dir, branch go
+#     IDLE     clean, not in use, has unmerged commits, untouched for N days (REAP_DAYS, default 14)
+#              -> worktree and build dir go, the BRANCH STAYS (the commits are safe there; `git worktree add` brings it back)
+#     ORPHAN   a NAME-target build dir whose worktree is gone -> deleted
+#     KEEP     uncommitted changes, a process running inside it, `git worktree lock`ed, or recent
+#   "In use" = any process whose working directory is inside the worktree (read from /proc), so a running agent's
+#   tree is never touched. Dry run by default: prints the table and how much it would free. --apply does it.
+#   Never removes a worktree with uncommitted changes, never deletes a branch with unmerged commits.
+set -uo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+export AD_TOOL=ad-reap
+# shellcheck source=../lib/agentdev.sh
+. "$HERE/../lib/agentdev.sh"
+apply=0; days=""; allwt=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) ad_help "$0"; exit 0 ;;
+    --apply) apply=1 ;;
+    --days) days=$2; shift ;;
+    --all-worktrees) allwt=1 ;;
+    *) ad_die "unknown option $1 (see --help)" ;;
+  esac; shift
+done
+ad_load
+[ -n "${PROJECT_ROOT:-}" ] || ad_die "no project: run inside the repo or set PROJECT_ROOT"
+days=${days:-$REAP_DAYS}
+G() { git -C "$PROJECT_ROOT" "$@"; }
+now=$(date +%s)
+G worktree prune
+
+# working directories of every process we can see, once
+mapfile -t cwds < <(for p in /proc/[0-9]*; do readlink "$p/cwd" 2>/dev/null; done | sort -u)
+in_use() { local c; for c in "${cwds[@]}"; do case "$c/" in "$1"/*) return 0 ;; esac; done; return 1; }
+kb() { [ -e "$1" ] && du -sk "$1" 2>/dev/null | cut -f1 || echo 0; }
+human() { awk -v k="$1" 'BEGIN{ if (k>=1048576) printf "%.1fG", k/1048576; else if (k>=1024) printf "%.0fM", k/1024; else printf "%dK", k }'; }
+
+printf '%-7s %-26s %-24s %6s %8s  %s\n' VERDICT WORKTREE BRANCH IDLE_D SIZE WHY
+total=0; acted=0
+declare -A seen_target=()
+while IFS=$'\t' read -r path branch locked; do
+  [ "$path" = "$PROJECT_ROOT" ] && continue
+  if [ $allwt = 0 ]; then case "$path/" in "$WORKTREES_DIR"/*) ;; *) continue ;; esac; fi
+  name=$(basename "$path"); target=$TARGETS_DIR/$name-target
+  seen_target[$target]=1
+  size=$(( $(kb "$target") + $(kb "$path") ))
+  # idle = newest of: last commit, newest file in the working tree (skipping .git and build output)
+  last=$(git -C "$path" log -1 --format=%ct 2>/dev/null || echo 0)
+  newest=$(find "$path" -xdev \( -name .git -o -name target -o -name node_modules \) -prune -o -type f -newermt "@$last" -printf '%T@\n' 2>/dev/null | sort -n | tail -1)
+  newest=${newest%.*}; [ -n "$newest" ] && [ "$newest" -gt "$last" ] && last=$newest
+  idle=$(( (now - last) / 86400 ))
+  verdict=KEEP; why=""
+  if [ -n "$locked" ]; then why="locked"
+  elif in_use "$path"; then why="a process is running in it"
+  elif [ -n "$(git -C "$path" status --porcelain 2>/dev/null)" ]; then why="uncommitted changes"
+  elif [ "$branch" = "(detached)" ]; then
+    if G merge-base --is-ancestor "$(git -C "$path" rev-parse HEAD)" "$BASE_REF" 2>/dev/null; then verdict=REAP; why="detached, in $BASE_REF"
+    elif [ $idle -ge "$days" ]; then verdict=IDLE; why="detached, idle"
+    else why="recent"; fi
+  else
+    left=$(G cherry "$BASE_REF" "$branch" 2>/dev/null | grep -c '^+')
+    if [ "$left" = 0 ]; then verdict=REAP; why="all commits in $BASE_REF"
+    elif [ $idle -ge "$days" ]; then verdict=IDLE; why="$left unmerged commit(s), branch kept"
+    else why="$left unmerged commit(s), recent"; fi
+  fi
+  printf '%-7s %-26s %-24s %6s %8s  %s\n' "$verdict" "$name" "${branch:0:24}" "$idle" "$(human $size)" "$why"
+  [ $verdict = KEEP ] && continue
+  total=$((total + size))
+  if [ $apply = 1 ]; then
+    G worktree remove "$path" && rm -rf "$target" && acted=$((acted + 1))
+    if [ $verdict = REAP ] && [ "$branch" != "(detached)" ]; then G branch -D "$branch" >/dev/null 2>&1 || true; fi
+  fi
+done < <(G worktree list --porcelain | awk '
+  /^worktree /{p=substr($0,10); b="(detached)"; l=""}
+  /^branch /{b=substr($0,19)}
+  /^locked/{l="locked"}
+  /^$/{print p"\t"b"\t"l}
+  END{if(p!="") print p"\t"b"\t"l}' | awk -F'\t' '!s[$1]++')
+
+# build dirs whose worktree is gone
+if [ -d "$TARGETS_DIR" ]; then
+  for t in "$TARGETS_DIR"/*-target; do
+    [ -d "$t" ] || continue
+    [ -n "${seen_target[$t]:-}" ] && continue
+    [ -e "${t%-target}/.git" ] && continue
+    size=$(kb "$t")
+    printf '%-7s %-26s %-24s %6s %8s  %s\n' ORPHAN "$(basename "$t")" - - "$(human "$size")" "no worktree"
+    total=$((total + size))
+    if [ $apply = 1 ]; then rm -rf "$t" && acted=$((acted + 1)); fi
+  done
+fi
+if [ $apply = 1 ]; then echo "ad-reap: removed $acted item(s), freed about $(human $total)"
+else echo "ad-reap: dry run, would free about $(human $total) (--apply to do it)"; fi

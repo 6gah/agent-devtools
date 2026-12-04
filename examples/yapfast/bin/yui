@@ -1,0 +1,32 @@
+#!/bin/bash
+# yui [-C WORKTREE] start|do|stop|status|relaunch ...   the private test display for ANY worktree.
+#   yui start --discord                       (builds the worktree's app with the devtools patch, headless Weston + fake Discord)
+#   yui do 'goto settings/appearance' 'dump'  (dump = the window as text; read it instead of a screenshot)
+#   yui do 'shot NAME'                        (.local/ui-session/shots/NAME.png, upright)
+#   yui stop
+# It applies the devtools patch if the worktree lacks it (ydt remove before committing), sets the
+# environment this machine needs (nix flakes, Weston's pixman renderer, no audio) and runs the
+# worktree's own scripts/ui-session. Sessions are per worktree (.local/ui-session) on their own
+# private Weston socket, so two agents never see each other's windows and nothing touches the desktop.
+# Full command list: scripts/ui-session's header in the worktree.
+# [examples/yapfast] Reference copy of a tool from the Yapfast setup this repo grew out of. Paths are
+# generalized (YAPFAST_SRC = folder of worktrees, YAPFAST_WORK = scratch/tools folder); it calls tools that are
+# not in this repo (ydt: a private devtools patch; scripts/ui-session: Yapfast's own headless test display).
+# Read it for the pattern; it does not run as-is outside that setup.
+YAPFAST_SRC=${YAPFAST_SRC:-$HOME/src/yapfast-src}
+YAPFAST_WORK=${YAPFAST_WORK:-$HOME/src/yapfast-work}
+set -euo pipefail
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+wt=.
+if [ "${1:-}" = -C ]; then wt=$2; shift 2; fi
+wt=$(cd "$wt" && git rev-parse --show-toplevel)
+cd "$wt"
+export NIX_CONFIG="experimental-features = nix-command flakes"
+export YAPFAST_WESTON_RENDERER=${YAPFAST_WESTON_RENDERER:-pixman}
+export PIPEWIRE_REMOTE=/nonexistent PULSE_SERVER=unix:/nonexistent
+[ -f .local/yenv ] && . .local/yenv
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-12}
+case "${1:-}" in
+  start|relaunch) "$HERE/ydt" apply "$wt" >&2 ;;
+esac
+exec scripts/ui-session "$@"

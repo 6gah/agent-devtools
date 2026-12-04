@@ -1,0 +1,2 @@
+- UI work: run the app headless in its own private display session (never the human's screen or pointer). Read a text dump of the window before taking a picture; take a picture only when pixels matter.
+- Use fake data from a local fixture patch, never real accounts. Note the branch and sha next to every picture.
