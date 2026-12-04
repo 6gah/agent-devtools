@@ -145,16 +145,17 @@ From the setup in `examples/yapfast/` (12 threads, 15 GB RAM, other agents build
 ## ad-reap (the new tool)
 
 Agents make worktrees and 5 GB build dirs and do not always clean them up; the disk fills and every agent fails
-at once. `ad-reap` sorts every task worktree and build dir (example output):
+at once. `ad-reap` sorts every task worktree and build dir. A real dry run on a toy repo set up with one of
+each case (the sizes are small because the toy build dirs are):
 
 ```
 VERDICT WORKTREE                   BRANCH                   IDLE_D     SIZE  WHY
-REAP    fix-login                  fix-login                     3     4.9G  all commits in origin/main
-IDLE    theme-picker               theme-picker                 21     5.2G  2 unmerged commit(s), branch kept
-KEEP    host-api                   host-api                      0     6.1G  a process is running in it
-KEEP    docs-pass                  docs-pass                     9     312M  uncommitted changes
-ORPHAN  old-spike-target           -                             -     3.8G  no worktree
-ad-reap: dry run, would free about 13.9G (--apply to do it)
+KEEP    docs-pass                  docs-pass                     0     872K  uncommitted changes
+REAP    fix-login                  fix-login                     0     652K  all commits in origin/main
+KEEP    host-api                   host-api                      0       1M  a process is running in it
+IDLE    theme-picker               theme-picker                 21     196K  2 unmerged commit(s), branch kept
+ORPHAN  old-spike-target           -                             -     744K  no worktree
+ad-reap: dry run, would free about 2M (--apply to do it)
 ```
 
 It never removes a worktree with uncommitted changes or one a process is running in (it reads every process's
